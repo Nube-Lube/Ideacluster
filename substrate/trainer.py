@@ -1,0 +1,176 @@
+"""Trainer: bf16 autocast, grad accumulation, grad checkpointing, fused/8-bit
+AdamW, cosine schedule, heldout eval, atomic checkpoints with auto-resume."""
+from __future__ import annotations
+
+import json
+import os
+import time
+
+import numpy as np
+import torch
+
+from .config import SubstrateConfig, config_stable_hash
+from .data import PackedPretrainDataset, build_heldout, require_train_data
+from .model import build_model, count_params
+from .utils import lr_at, param_groups, set_seed, save_ckpt, latest_ckpt, load_ckpt
+
+
+def build_optimizer(model, cfg):
+    groups = param_groups(model, cfg.train.weight_decay)
+    if cfg.train.opt8bit:
+        try:
+            import bitsandbytes as bnb
+            return bnb.optim.AdamW8bit(groups, lr=cfg.train.lr, betas=cfg.train.betas,
+                                       eps=cfg.train.adam_eps)
+        except ImportError:
+            print("[trainer] bitsandbytes not available; using fused AdamW")
+    if cfg.train.fused_adam and torch.cuda.is_available():
+        return torch.optim.AdamW(groups, lr=cfg.train.lr, betas=cfg.train.betas,
+                                  eps=cfg.train.adam_eps, fused=True)
+    return torch.optim.AdamW(groups, lr=cfg.train.lr, betas=cfg.train.betas,
+                             eps=cfg.train.adam_eps)
+
+
+@torch.no_grad()
+def eval_heldout(model, heldout, device, amp):
+    """Mean CE over fixed heldout windows. Returns (loss, ppl)."""
+    if heldout is None:
+        return None, None
+    model.eval()
+    losses = []
+    for i in range(0, heldout.shape[0], 8):
+        batch = heldout[i:i + 8].to(device)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+            logits = model(batch)
+        shift_logits = logits[:, :-1].float()
+        shift_ids = batch[:, 1:]
+        loss = torch.nn.functional.cross_entropy(
+            shift_logits.reshape(-1, shift_logits.size(-1)), shift_ids.reshape(-1))
+        losses.append(loss.item() * batch.shape[0])
+    model.train()
+    n = heldout.shape[0]
+    loss = sum(losses) / n
+    return loss, float(np.exp(loss))
+
+
+def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
+    # ---- preflight: fail in <1s with a readable report, before any GPU work
+    require_train_data(cfg.data)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    amp = cfg.train.bf16 and device == "cuda"
+    set_seed(cfg.train.seed)
+
+    model = build_model(cfg.model).to(device)
+    model.grad_ckpt = cfg.train.grad_ckpt and device == "cuda"
+    if cfg.train.compile and hasattr(torch, "compile") and device == "cuda":
+        try:
+            model = torch.compile(model)
+        except Exception as e:
+            print(f"[trainer] compile skipped: {e}")
+    if not quiet:
+        print(json.dumps(count_params(model), indent=2))
+        print(f"[trainer] device={device} amp={amp} grad_ckpt={model.grad_ckpt}")
+
+    opt = build_optimizer(model, cfg)
+    heldout = build_heldout(cfg.data.heldout_glob, tokenizer, cfg.model.seq_len,
+                            cfg.data.text_key, cfg.data.heldout_windows)
+    if heldout is not None and not quiet:
+        print(f"[trainer] heldout: {tuple(heldout.shape)} windows")
+    elif heldout is None and not quiet:
+        print("[trainer] WARNING: heldout glob matched nothing - eval disabled")
+
+    train_ds = PackedPretrainDataset(cfg.data.train_glob, tokenizer, cfg.model.seq_len,
+                                     cfg.data.text_key, cfg.data.shuffle_buffer,
+                                     seed=cfg.train.seed)
+    loader = torch.utils.data.DataLoader(
+        train_ds, batch_size=cfg.train.micro_bs, num_workers=cfg.data.num_workers,
+        pin_memory=(device == "cuda"), drop_last=True,
+        persistent_workers=cfg.data.num_workers > 0)
+
+    # ------- schedule length: steps or tokens -> steps
+    per_step_tokens = cfg.train.micro_bs * cfg.train.grad_accum * cfg.model.seq_len
+    total_steps = cfg.train.steps
+    if total_steps is None and cfg.train.tokens:
+        total_steps = max(1, cfg.train.tokens // per_step_tokens)
+    total_steps = int(total_steps)
+
+    # ------- resume
+    run_dir = os.path.join(cfg.train.out_dir, cfg.name)
+    start_step = 0
+    last = latest_ckpt(run_dir, cfg.name)
+    cfg_hash = config_stable_hash(cfg)
+    if last:
+        payload = load_ckpt(last, model, opt)
+        if payload.get("cfg_hash") != cfg_hash:
+            print(f"[trainer] config changed since checkpoint ({last}); refusing to mix. "
+                  f"Delete {run_dir} or change run name.")
+            raise SystemExit(1)
+        start_step = payload["step"] + 1
+        if not quiet:
+            print(f"[trainer] resumed from {last} at step {start_step}")
+
+    if not quiet:
+        print(f"[trainer] total_steps={total_steps} "
+              f"({per_step_tokens} tok/step, ~{total_steps * per_step_tokens / 1e9:.2f}B tokens)")
+
+    model.train()
+    it = iter(loader)
+    t0 = time.time()
+    tokens_seen = start_step * per_step_tokens
+    best_held = float("inf")
+    log = []
+
+    for step in range(start_step, total_steps):
+        lr = lr_at(step, total_steps, cfg.train)
+        for g in opt.param_groups:
+            g["lr"] = lr
+        opt.zero_grad(set_to_none=True)
+
+        # ---- accumulate micro-batches
+        accum_loss = 0.0
+        for _ in range(cfg.train.grad_accum):
+            try:
+                batch = next(it)
+            except StopIteration:
+                it = iter(loader)
+                batch = next(it)
+            batch = batch.to(device, non_blocking=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                logits = model(batch)
+            shift_logits = logits[:, :-1].float()
+            shift_ids = batch[:, 1:]
+            loss = torch.nn.functional.cross_entropy(
+                shift_logits.reshape(-1, shift_logits.size(-1)), shift_ids.reshape(-1))
+            (loss / cfg.train.grad_accum).backward()
+            accum_loss += loss.detach()
+
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
+        opt.step()
+
+        loss_v = accum_loss.item() / cfg.train.grad_accum
+        tokens_seen += per_step_tokens
+        log.append({"step": step, "loss": loss_v, "lr": lr})
+
+        # ---- cadence
+        if (step + 1) % cfg.train.log_every == 0 and not quiet:
+            el = time.time() - t0
+            tps = (step + 1 - start_step) * per_step_tokens / el
+            print(f"step {step + 1:6d} | loss {loss_v:6.3f} | lr {lr:.2e} | "
+                  f"{tps:8.0f} tok/s | elapsed {el / 60:5.1f}m", flush=True)
+
+        if (step + 1) % cfg.train.eval_every == 0 or step + 1 == total_steps:
+            h, ppl = eval_heldout(model, heldout, device, amp)
+            if h is not None and not quiet:
+                print(f"  heldout loss {h:6.3f} | ppl {ppl:7.1f}", flush=True)
+                best_held = min(best_held, h)
+
+        if (step + 1) % cfg.train.save_every == 0 or step + 1 == total_steps:
+            p = save_ckpt(run_dir, cfg.name, step + 1, model, opt, cfg,
+                          {"cfg_hash": cfg_hash})
+            if not quiet:
+                print(f"  saved {p}", flush=True)
+
+    if not quiet:
+        print(f"[trainer] done. best heldout loss: "
+              f"{best_held if best_held < float('inf') else 'n/a'}")
+    return model, log

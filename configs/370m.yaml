@@ -1,0 +1,30 @@
+name: sub370m
+tokenizer: tokenizer.json
+model:
+  d_model: 1024         # ~372M total (verified via count_params)
+  n_layers: 30
+  n_heads: 16
+  n_kv_heads: 4         # GQA g=4
+  seq_len: 1024
+  vocab_size: 32768
+  ffn: dense
+data:
+  train_glob: ["data/raw/**/*.parquet", "data/raw/**/*.jsonl"]
+  heldout_glob: ["data/raw/fineweb-edu/sample/100BT/*.parquet"]
+  shuffle_buffer: 50000
+  heldout_windows: 128
+train:
+  micro_bs: 16
+  grad_accum: 8          # eff. batch 128 x 1024 = 131k tok/step
+  steps: 30000           # 3.9B tokens; lower for shorter first runs
+  lr: 2.0e-3
+  min_lr_pct: 0.1
+  warmup_pct: 0.02
+  weight_decay: 0.1
+  bf16: true
+  grad_ckpt: true
+  compile: false         # try true on the 5090; can give 1.2-1.4x
+  eval_every: 1000
+  log_every: 50
+  save_every: 2000
+  seed: 1234

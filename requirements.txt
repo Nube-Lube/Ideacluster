@@ -1,0 +1,14 @@
+# core (required)
+torch>=2.7            # 5090 needs the cu128 build: pip install torch --index-url https://download.pytorch.org/whl/cu128
+tokenizers>=0.20
+pyarrow>=16
+pyyaml>=6
+numpy>=1.26
+huggingface_hub>=0.25
+
+# optional: compressed jsonl support
+zstandard>=0.22
+
+# optional: 8-bit optimizer for configs/1.4b.yaml (Windows wheels exist; if it
+# fails to install, set opt8bit: false in the config and lower micro_bs)
+# bitsandbytes>=0.45

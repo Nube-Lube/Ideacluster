@@ -1,0 +1,29 @@
+name: debug
+tokenizer: tokenizer.json
+model:
+  d_model: 256
+  n_layers: 6
+  n_heads: 8
+  n_kv_heads: 2        # GQA
+  seq_len: 512
+  vocab_size: 32768
+  ffn: dense
+data:
+  train_glob: ["data/raw/**/*.parquet", "data/raw/**/*.jsonl"]
+  heldout_glob: ["data/raw/fineweb-edu/sample/100BT/*.parquet"]
+  shuffle_buffer: 20000
+  heldout_windows: 64
+train:
+  micro_bs: 16
+  grad_accum: 2
+  steps: 2000
+  lr: 2.0e-3
+  min_lr_pct: 0.1
+  warmup_pct: 0.03
+  weight_decay: 0.1
+  bf16: true
+  grad_ckpt: false
+  eval_every: 250
+  log_every: 50
+  save_every: 500
+  seed: 1234

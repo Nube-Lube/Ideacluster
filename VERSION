@@ -1,0 +1,10 @@
+substrate v0.1.3 (2026-10-05)
+
+Changes vs v0.1.2:
+- data loader: glob recursive=True (files under nested data/raw dirs were invisible)
+- data loader: shuffle-buffer starvation guard (small corpora hang)
+- config loader: YAML numeric-string coercion ('1e-3' parsed as str)
+- trainer: data preflight before model build
+- download_data.py: --files N (measured download) + post-download verification
+
+Verify your build: after extraction run  type VERSION
