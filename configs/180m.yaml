@@ -16,7 +16,7 @@ data:
 train:
   micro_bs: 16
   grad_accum: 8          # eff. batch 128 x 1024 = 131k tok/step
-  steps: 2368 #30000           # ~3.9B tokens on the 100BT sample; raise for real runs
+  steps: 12000 #30000           # ~3.9B tokens on the 100BT sample; raise for real runs
   lr: 2.5e-3
   min_lr_pct: 0.1
   warmup_pct: 0.02
@@ -26,5 +26,5 @@ train:
   compile: false         # try true on the 5090; can give 1.2-1.4x
   eval_every: 1000
   log_every: 50
-  save_every: 2000
+  save_every: 200
   seed: 1234

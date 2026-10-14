@@ -23,6 +23,9 @@ python scripts\train_bpe.py --vocab 32768
 python scripts\train.py --config configs\debug.yaml      # 10 min, get the feel
 python scripts\train.py --config configs\370m.yaml        # first real run
 python scripts\train.py --config configs\1.4b.yaml        # ceiling for 32 GB
+
+# 5. watch live curves in a second terminal (loss, lr, grad_norm, tok/s, heldout)
+tensorboard --logdir runs        # -> http://localhost:6006
 ```
 
 ## Testing a trained model
@@ -40,8 +43,9 @@ python scripts\generate.py --config configs\180m.yaml --name sweep1b --max-token
 python scripts\generate.py --config configs\debug.yaml --selftest
 ```
 
-- Both scripts auto-load the latest `ckpts\<name>\<name>_step*.pt`; pass
-  `--ckpt <path>` to pick an older one.
+- Both scripts auto-load the newest run — `ckpts\<name>-<n>\<name>-<n>_step*.pt`
+  (highest n that actually contains a checkpoint); `--run N` picks a specific
+  run, `--ckpt <path>` an exact file.
 - `eval.py` uses the *same* window-building as the trainer's in-run
   `heldout loss` lines, so numbers are directly comparable across runs and
   checkpoints as long as `--data`/`--windows` are identical.
@@ -59,11 +63,12 @@ move data\raw\fineweb-edu\sample\100BT\000_00000.parquet data\holdout\
 and set `heldout_glob: ["data/holdout/*.parquet"]` in the config (or always
 pass `--data "data\holdout\*.parquet"` to eval.py).
 
-**Every sweep run gets a fresh `--name`.** `--steps` changes the schedule but
-not the model config, so the config-hash guard does not fire - re-running with
-the same name silently *resumes* the previous run instead of starting fresh.
-`sweep05b`, `sweep1b`, `sweep2b`, `sweep4b` ... keeps checkpoints separate and
-forces fresh starts.
+**Sweep runs.** `--steps` changes the schedule but not the model config, so the
+config-hash guard does not fire - re-running with the same name silently
+*resumes* the latest run instead of starting fresh. Pass `--new` to start the
+next numbered folder (`180m-0`, `180m-1`, ...) for each sweep point, or keep
+using a distinct `--name` per sweep variant (`sweep05b`, `sweep1b`, ...) -
+folders and TensorBoard dirs number per name.
 
 **What to expect** (more tokens -> better text; don't panic at debug scale):
 
@@ -79,16 +84,169 @@ Red flags: loss stuck > 7 or NaN; loss drops to ~1.5 suspiciously fast (byte
 tokenizer, no merges - check `tokenizer.json` has real merges); generation
 repeats one token forever (try temperature 0.8, not 0); preview is mojibake.
 
+## Mixing data sources by weight
+
+`data.mix` weights named corpora from `configs/sources.yaml`. Every `seq_len`
+window is drawn from exactly one source, so a weight is a share of **tokens**,
+not of documents - which matters here, because FineWeb docs average ~5k chars
+and reddit posts ~500, so mixing by document would hand reddit roughly a tenth
+of the token share you asked for.
+
+Weights are normalized at load, so `0.5/0.5` and `5/1` are the same mix and
+you never have to make them add to 1.0.
+
+```cmd
+REM what's registered, and how much data is really behind each source
+python scripts\mix_data.py
+
+REM 50/50 against the 370m run's token budget, with the epoch cost reported
+python scripts\mix_data.py --mix fineweb-edu=0.5,reddit-curated=0.5 --config configs\370m.yaml
+
+REM write it into the config (prints a diff first; --write applies)
+python scripts\mix_data.py --mix fineweb-edu=0.5,reddit-curated=0.5 ^
+                           --config configs\370m.yaml --apply configs\370m.yaml --write
+```
+
+`configs/370m.yaml` ships with `fineweb-edu: 0.5, reddit-curated: 0.5`. An empty
+`mix:` falls back to the old single-corpus `train_glob` behaviour, so every
+other config is unaffected.
+
+**A weight is a claim about data you may not have.** A source smaller than its
+share of the budget silently re-epochs - the run starts fine and just trains
+the same documents over and over - so `mix_data.py` prints an epoch count per
+source and flags anything past `--max-epochs` (default 1.0). As shipped:
+
+| source | docs | ~tokens | at 50% of a 786M-token run |
+|---|---|---|---|
+| fineweb-edu | 4.35M | 5.6B | 0.07 epochs - fine |
+| reddit-curated | 294,751 | 81.6M | **~5.0 epochs** |
+
+**Measured, from the first real month (2026-03):**
+
+| stage | scanned | kept |
+|---|---|---|
+| 1 - submissions | 45,737,584 posts | 279,341 (0.61%) |
+| 2 - comments | 339,413,472 comments | 450,428 of 5,434,981 matched (8.3%) |
+| 3 - assemble | - | 279,341 records: **35,838 conversation**, 243,503 document |
+
+**78.0M tokens in 21.6 min** (stage 1) + ~25 min (stage 2), from one month of
+68.40 GB of dumps. Extrapolates to **~6 months of dumps for 393M tokens** at
+this ratio - about **410 GB downloaded** in total.
+
+Note the split: comments are only **~13.6M of the 78M tokens (~17%)** - posts
+still dominate, because `--min-comment-score 10` lets through just 8.3% of the
+comments that match a kept post, and only 62,381 of 279,341 posts end up with
+any answer at all. If comments should be the bulk of the corpus (they are what
+the distillation work consumes), the levers are `--min-comment-score` and
+`--comments-per-post`, both of which can be re-run over the same dumps without
+downloading again.
+
+The 50/50 mix is correct but still repeats the reddit half ~5x until more
+months land.
+
+## Collecting curated Reddit
+
+Raw Arctic Shift dumps live in `data/raw/reddit/dumps/` and are *not* matched
+by any train glob (only `*.parquet` and `*.jsonl` are). Recent months are
+**torrent-only** - there is no per-file HTTPS link, so a month cannot be
+range-sliced. Each monthly torrent carries both halves:
+
+| file | size | role |
+|---|---|---|
+| `RS_YYYY-MM.zst` | ~21.6 GB | submissions; carries `_meta`, `depth`, `is_self`, `stickied`, `post_hint` |
+| `RC_YYYY-MM.zst` | ~46.8 GB | comments - the bulk of the corpus |
+
+**68.40 GB per month** (verified byte-exact against the torrent metadata for
+2026-03). The torrent preserves an internal `comments/` + `submissions/`
+folder, so move the two `.zst` files **flat** into the dumps dir - `--months`
+looks for `RS_<month>.zst` / `RC_<month>.zst` directly in it.
+
+```cmd
+REM 1. print the magnet link, sizes and target filenames for a month
+python lubriscraper\pipeline\reddit_bulk.py --print-magnet 2026-03
+
+REM 2. add that magnet in qBittorrent; let it finish; leave both .zst files
+REM    in data\raw\reddit\dumps\ with their exact names
+
+REM 3. filter it into data\raw\reddit\, then delete the ~62 GB of dumps
+python lubriscraper\pipeline\reddit_bulk.py --months 2026-03 ^
+    --profile curated-list-only --tag reddit-curated --delete-after-filter
+```
+
+Several months in one go, stopping once the token target is met:
+
+```cmd
+python lubriscraper\pipeline\reddit_bulk.py ^
+    --months 2026-03,2026-02,2026-01,2025-12,2025-11,2025-10 ^
+    --profile curated-list-only --tag reddit-curated --target-tokens 400M ^
+    --delete-after-filter
+```
+
+`--target-tokens` accepts `400M`/`2_500_000`; the loop reports cumulative yield
+after each month and prints how many more months it projects you need.
+A month missing its `.zst` is skipped with the magnet to fetch it, not fatal.
+Both `.zst` and plain `.jsonl` dumps are accepted, so small fixtures work too.
+
+**Disk and SSD.** `--delete-after-filter` removes each month's dumps once
+filtered, so peak disk is **one month (~47 GB)** rather than the whole run. But
+**keep the dumps until you are happy with the filter settings** - re-running
+with different comment thresholds is then free, and re-downloading 68 GB is
+not. Measured total for 6 months: ~410 GB downloaded, peak disk ~70 GB.
+Endurance counts bytes written and deleting costs nothing, so ~410 GB is ~0.07%
+of a 1 TB drive's 600 TBW rating - wear is a non-issue. Free space is the real
+constraint.
+
+### Why `--profile curated-list-only`
+
+The original floors (`plan/reddit-scraper.md`: score >=100 Tier A / >=25 Tier B,
+>=20 comments) are far too strict to reach 400M tokens. Measured on the same
+2.53M-submission slice:
+
+| profile | posts | tokens | months for 400M |
+|---|---|---|---|
+| `curated` (original floors) | 672 | 0.21M | ~96 months (8 years) |
+| `+ min_comments 10, min_score 25` | 1,384 | 0.40M | ~51 months (4.2 yr) |
+| **`curated-list-only`** | **15,410** | **3.55M** | **~7.7 months** |
+
+(all measured on the same 44.5-hour slice, so the three rows are directly
+comparable; a real month under this profile yields **78.0M tokens**)
+
+`min_comments 20->10` is not the lever - it only moves 182 posts. The score
+floors are: relaxing them is worth **16.9x**. `curated-list-only` therefore
+keeps the subreddit allowlist as the only quality gate (plus `min_body` 100,
+removed / nsfw / bot / mod / link-post, and unverified `?` subs), which is the
+curation argument `subreddits.md` already makes - "a 3k-member trade sub never
+produces a 100-point post". Per-flag overrides still win over the preset.
+
+The local `RS_2026-01.zst` is a **truncated** slice - 2026-01-01 00:00 ->
+01-02 20:31, ~44.5 hours - and there is no `RC_*` dump for it, so every record
+is `kind: "document"` with no answers. A full month including comments is what
+produces the Q&A `conversation` records the distillation work needs. Replace
+that slice rather than keeping it alongside a full 2026-01, or the pipeline
+counts the same posts twice.
+
+**`num_workers` caveat.** Per-source file sharding needs at least one file per
+worker *per source*. With fewer, every worker reads that source whole: the
+token ratio still holds (each worker emits its full weighted share) but the
+documents repeat a bit more, and the loader prints a `[data]` note saying so.
+Single-file sources hit this at `num_workers > 1`.
+
 ## Layout
 
 ```
 substrate/          the package (model, data, trainer, config, tokenizer, ffns)
 configs/            debug.yaml / 370m.yaml / 1.4b.yaml
+configs/sources.yaml  named data sources for weighted mixing (data.mix)
 scripts/            train.py, train_bpe.py, download_data.py, smoke_test.py,
-                    generate.py (sampling + KV selftest), eval.py (held-out loss)
+                    generate.py (sampling + KV selftest), eval.py (held-out loss),
+                    mix_data.py (weigh + combine corpora)
 data/raw/           put .jsonl or .parquet anywhere under here (any depth)
+data/raw/reddit/    dumps/ = raw Arctic Shift .zst (not trainable);
+                    reddit-*.jsonl = the built corpora
 data/smoke/         synthetic corpus for the smoke test
-ckpts/              checkpoints (auto-resume: re-run the same command)
+ckpts/              per-run folders ckpts/<name>-<n> (180m-0, 180m-1, ...);
+                    re-run auto-resumes the latest, --new starts the next number
+runs/               tensorboard event files, one dir per run (tensorboard --logdir runs)
 tokenizer.json      created by train_bpe.py
 ```
 
@@ -111,11 +269,23 @@ if you change it.
 
 - **5090**: needs torch >= 2.7 with the cu128 index (see requirements.txt).
   Everything runs native Windows; no WSL required.
-- **Resume is automatic** — same config + same run name continues from the last
-  checkpoint. A changed model config is refused (config hash mismatch); use a
-  new `--name` or delete the run folder.
+- **Per-run checkpoint folders**: every training session lives in
+  `ckpts\<name>-<n>` (`180m-0`, `180m-1`, ...). Re-running the same command
+  auto-resumes the latest folder; `--new` starts the next number (`--name`
+  still isolates differently-named experiments). `keep_last_k` pruning applies
+  *within* a folder, so earlier runs are never touched. A changed model config
+  is refused on resume (config hash mismatch) - pass `--new`.
 - **Watch**: `step | loss | lr | tok/s` every 50 steps; `heldout loss | ppl` at
   eval intervals. Loss ~10.5 at init; <3.5 within the first hour on 370m.
+- **TensorBoard**: every run also writes `runs\<name>-<n>` beside
+  `ckpts\<name>-<n>` — resume appends to the same event dir, `--new`/`--name`
+  keep runs separate. Scalars:
+  `train/loss`, `train/lr`, `train/grad_norm`, `train/tokens_seen`,
+  `train/tokens_per_sec` (at `log_every`), `eval/heldout_loss`,
+  `eval/heldout_ppl`, `eval/best_heldout_loss` (at `eval_every`), plus the full
+  config on a `config` text tab. Open with `tensorboard --logdir runs`; set
+  `tensorboard: false` in the config to turn it off (or if the package is
+  missing — training warns once and continues).
 - **Data budgeting**: FineWeb-Edu 100BT sample = 286 GB total (140 files;
   ~2.15 GB and ~0.75B tokens per file). `download_data.py --files N` pulls
   exactly N files. Tokens seen = steps x (micro_bs x grad_accum x seq_len);
@@ -125,6 +295,11 @@ if you change it.
   nesting, `.zst` jsonl also supported.
 - **Idea cluster**: do not modify the backbone. Register a module and switch the
   config — see `IDEA_CLUSTER.md`.
+- **Mixing**: `data.mix: {name: weight}` against `configs/sources.yaml` draws
+  that share of *tokens* per source; `scripts/mix_data.py` builds the block and
+  reports the epoch cost. See "Mixing data sources by weight" above — the
+  weights shipped in `370m.yaml` are honest about the ratio but **not** about
+  how many times the reddit half repeats.
 
 ## "No data files matched" triage
 

@@ -5,8 +5,8 @@ Usage (from the repo root, cmd.exe):
   python scripts\generate.py --config configs\debug.yaml --prompt "The"
   python scripts\generate.py --config configs\180m.yaml --name sweep1b --prompt "Once upon a time"
 
-Checkpoint resolution: --ckpt <path> wins; otherwise the latest
-ckpts/<name>/<name>_step*.pt for the config's run name.
+Checkpoint resolution: --ckpt <path> wins; --run N pins run <name>-N;
+otherwise the newest folder under ckpts/ that holds a checkpoint.
 
 --selftest compares cached incremental generation against a full forward
 (greedy). They must agree token-for-token; this exercises the KV-cache
@@ -24,7 +24,7 @@ import _bootstrap  # noqa: F401 - locates the substrate package
 from substrate.config import load_config
 from substrate.tokenizer import Tok
 from substrate.model import build_model, count_params
-from substrate.utils import latest_ckpt
+from substrate.utils import find_run_ckpt
 
 
 def strip_prefix(sd):
@@ -44,11 +44,11 @@ def load_run(args):
     if getattr(args, "ckpt", None):
         path = args.ckpt
     else:
-        run_dir = os.path.join(cfg.train.out_dir, cfg.name)
-        path = latest_ckpt(run_dir, cfg.name)
+        path = find_run_ckpt(cfg.train.out_dir, cfg.name,
+                             getattr(args, "run", None))
         if path is None:
-            sys.exit(f"[gen] no checkpoint found in {run_dir}. "
-                     f"Pass --ckpt <path> or train first.")
+            sys.exit(f"[gen] no checkpoint found under {cfg.train.out_dir} "
+                     f"for {cfg.name}. Pass --ckpt <path> or train first.")
 
     model = build_model(cfg.model)
     payload = torch.load(path, map_location="cpu", weights_only=False)
@@ -110,6 +110,8 @@ def main():
     ap.add_argument("--config", required=True)
     ap.add_argument("--name", default=None, help="run name (default: config's name)")
     ap.add_argument("--ckpt", default=None, help="explicit .pt path (default: latest)")
+    ap.add_argument("--run", type=int, default=None,
+                    help="run index under ckpts/ (default: newest run with a checkpoint)")
     ap.add_argument("--prompt", default=None,
                     help="prompt text; omit for interactive mode")
     ap.add_argument("--max-tokens", type=int, default=200)

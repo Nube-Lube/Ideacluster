@@ -98,7 +98,8 @@ def main():
         train=TrainConfig(micro_bs=16, grad_accum=2, steps=args.steps,
                           lr=1e-3, warmup_pct=0.05, eval_every=100, log_every=25,
                           save_every=10**9, bf16=False, grad_ckpt=False,
-                          fused_adam=False, seed=7, out_dir=os.path.join(SMOKE_DIR, "ckpts")),
+                          fused_adam=False, seed=7, out_dir=os.path.join(SMOKE_DIR, "ckpts"),
+                          tensorboard=False),  # smoke test stays artifact-free
     )
     set_seed(7)
     import shutil

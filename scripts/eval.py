@@ -28,7 +28,7 @@ from substrate.config import load_config
 from substrate.tokenizer import Tok
 from substrate.model import build_model, count_params
 from substrate.data import build_heldout, _iter_files
-from substrate.utils import latest_ckpt
+from substrate.utils import find_run_ckpt
 
 
 def strip_prefix(sd):
@@ -43,6 +43,8 @@ def main():
     ap.add_argument("--config", required=True)
     ap.add_argument("--name", default=None, help="run name (default: config's name)")
     ap.add_argument("--ckpt", default=None, help="explicit .pt path (default: latest)")
+    ap.add_argument("--run", type=int, default=None,
+                    help="run index under ckpts/ (default: newest run with a checkpoint)")
     ap.add_argument("--data", nargs="*", default=None,
                     help="glob(s) for eval files (default: config's heldout_glob)")
     ap.add_argument("--windows", type=int, default=None,
@@ -60,11 +62,13 @@ def main():
     if args.ckpt:
         path = args.ckpt
     else:
-        run_dir = os.path.join(cfg.train.out_dir, cfg.name)
-        path = latest_ckpt(run_dir, cfg.name)
+        path = find_run_ckpt(cfg.train.out_dir, cfg.name, args.run)
         if path is None:
-            sys.exit(f"[eval] no checkpoint found in {run_dir}. "
-                     f"Pass --ckpt <path> or train first.")
+            where = (os.path.join(cfg.train.out_dir, f"{cfg.name}-{args.run}")
+                     if args.run is not None
+                     else f"{cfg.train.out_dir} for run {cfg.name}")
+            sys.exit(f"[eval] no checkpoint found in {where}. "
+                     f"Pass --ckpt <path>, --run <n>, or train first.")
 
     heldout = build_heldout(globs, tok, cfg.model.seq_len, cfg.data.text_key,
                             n_windows)

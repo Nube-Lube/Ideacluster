@@ -3,6 +3,13 @@
 Reads are sequential over shards (HDD-friendly); the shuffle buffer decouples
 file order from sample order. Documents are concatenated with EOS and sliced
 into fixed windows (GPT-2 style packing).
+
+Weighted mixing: a config may declare `data.mix: {source_name: weight}`
+against the registry in configs/sources.yaml. Each source then gets its OWN
+packer, and the scheduler interleaves finished windows by weight - so the
+ratio is a ratio of TOKENS, not of documents. That distinction matters:
+fineweb docs average ~5k chars, reddit posts ~500, so mixing by document would
+give reddit roughly a tenth of the token share it was assigned.
 """
 from __future__ import annotations
 
@@ -10,11 +17,71 @@ import glob
 import json
 import os
 import random
-from typing import Iterator, List
+import sys
+from dataclasses import dataclass, field
+from typing import Dict, Iterator, List
 
 import numpy as np
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
+
+
+# ------------------------------------------------------------- named sources
+@dataclass
+class Source:
+    """One named corpus: a glob set plus its share of the training tokens."""
+    name: str
+    globs: List[str] = field(default_factory=list)
+    weight: float = 1.0
+    description: str = ""
+
+
+def load_sources(path: str) -> Dict[str, Source]:
+    """Parse configs/sources.yaml -> {name: Source}. Empty dict if absent."""
+    import yaml
+    if not os.path.isfile(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f) or {}
+    out: Dict[str, Source] = {}
+    for name, spec in (raw.get("sources") or {}).items():
+        if isinstance(spec, str):                 # allow `name: "glob"`
+            spec = {"globs": [spec]}
+        globs = spec.get("globs") or []
+        if isinstance(globs, str):
+            globs = [globs]
+        out[name] = Source(name=name, globs=list(globs),
+                           description=(spec.get("description") or "").strip())
+    return out
+
+
+def resolve_mix(mix: Dict[str, float], sources_file: str) -> List[Source]:
+    """Validate a {name: weight} map against the registry.
+
+    Weights are normalized, so `0.5/0.5` and `5/1` mean the same thing and a
+    user never has to make them add to 1.0 by hand.
+    """
+    reg = load_sources(sources_file)
+    unknown = [n for n in mix if n not in reg]
+    if unknown:
+        known = ", ".join(sorted(reg)) or "(none - no sources_file found)"
+        raise SystemExit(
+            f"unknown data source(s): {', '.join(unknown)}\n"
+            f"  known sources in {sources_file}: {known}")
+    total = float(sum(mix.values()))
+    if total <= 0:
+        raise SystemExit("data.mix weights sum to 0 - give at least one source a positive weight")
+    return [Source(name=n, globs=list(reg[n].globs), weight=float(mix[n]) / total,
+                   description=reg[n].description)
+            for n in mix]
+
+
+def mix_sources(data_cfg) -> List[Source]:
+    """Sources for a DataConfig: the declared mix, or one unweighted source
+    over train_glob (the legacy single-corpus behaviour)."""
+    if data_cfg.mix:
+        return resolve_mix(data_cfg.mix, data_cfg.sources_file)
+    return [Source(name="train", globs=list(data_cfg.train_glob))]
 
 
 # ---------------------------------------------------------------- file readers
@@ -108,26 +175,62 @@ def data_report(globs, train_globs=None):
     return "\n".join(lines)
 
 
+def mix_report(sources: List[Source], empty: List[str]) -> str:
+    """Explain a failed preflight for a multi-source mix: name the source that
+    came up dry, show its globs, what IS on disk, and the registry it came from."""
+    lines = ["DATA ERROR: a weighted mix references sources with no data files.", ""]
+    for s in sources:
+        files = _iter_files(s.globs)
+        mark = "ok  " if files else "EMPTY"
+        lines.append(f"  {mark} {s.name}  (weight {s.weight:.3f})")
+        for g in s.globs:
+            lines.append(f"        glob {g} -> {len(_iter_files([g]))} file(s)")
+    if empty:
+        lines += ["", f"  no files for: {', '.join(empty)}"]
+        root = os.path.commonpath([os.path.dirname(os.path.expanduser(g))
+                                   for s in sources for g in s.globs]) \
+            if any(s.globs for s in sources) else "."
+        lines.append(f"  searched under: {root}")
+        if os.path.isdir(root):
+            for entry in sorted(os.listdir(root))[:20]:
+                lines.append(f"    {entry}")
+    lines += ["", "  Check the names against configs/sources.yaml, or rebuild the "
+              "corpus (see its description there)."]
+    return "\n".join(lines)
+
+
 def require_train_data(data_cfg):
     """Preflight: call before model build. Exits fast with a readable report."""
-    files = _iter_files(list(data_cfg.train_glob))
-    if files:
-        return files
+    sources = mix_sources(data_cfg)
+    empty = []
+    for s in sources:
+        if not _iter_files(s.globs):
+            empty.append(s.name)
+    if not empty:
+        return sources
     import sys
-    c = survey_data(data_cfg.train_glob)
-    hint = bool(c["parquet"] or c["jsonl"])
-    sys.stderr.write(data_report(data_cfg.train_glob, train_globs=hint) + "\n")
+    if len(sources) == 1 and sources[0].name == "train":
+        c = survey_data(sources[0].globs)
+        hint = bool(c['parquet'] or c['jsonl'])
+        sys.stderr.write(data_report(sources[0].globs, train_globs=hint) + "\n")
+    else:
+        sys.stderr.write(mix_report(sources, empty) + "\n")
     raise SystemExit(2)
 
 
 # ---------------------------------------------------------------- dataset
-class PackedPretrainDataset(IterableDataset):
-    """Yields [seq_len] long tensors of packed tokens. Infinite (re-epochs)."""
+class _SourceStream:
+    """One source -> an infinite stream of packed seq_len token windows.
 
-    def __init__(self, globs: List[str], tokenizer, seq_len: int, text_key: str,
+    Each source owns its shuffle buffer and its packing leftover, so documents
+    are packed together within a source but never across sources. That is what
+    makes the caller's weight a share of tokens: every window is seq_len
+    tokens drawn entirely from one source.
+    """
+
+    def __init__(self, source: Source, tokenizer, seq_len: int, text_key: str,
                  shuffle_buffer: int = 50000, seed: int = 0):
-        super().__init__()
-        self.globs = globs
+        self.source = source
         self.tokenizer = tokenizer
         self.seq_len = seq_len
         self.text_key = text_key
@@ -135,26 +238,38 @@ class PackedPretrainDataset(IterableDataset):
         self.seed = seed
         self._files = None
 
-    def _worker_shards(self):
-        info = get_worker_info()
-        if info is None or info.num_workers <= 1:
-            return self.files()
-        return self.files()[info.id::info.num_workers]
-
-    def files(self):
+    def files(self) -> List[str]:
         if self._files is None:
-            self._files = _iter_files(self.globs)
+            files = _iter_files(self.source.globs)
+            info = get_worker_info()
+            if info is not None and info.num_workers > 1:
+                if len(files) >= info.num_workers:
+                    files = files[info.id::info.num_workers]   # shard per worker
+                elif files:
+                    # Fewer files than workers: a shard would leave some worker
+                    # with nothing, so every worker takes the whole source
+                    # instead. The TOKEN ratio still holds (each worker emits
+                    # its full weighted share) but the source gets re-read once
+                    # per worker, so its documents repeat a little more often.
+                    print(f"[data] source {self.source.name!r} has {len(files)} "
+                          f"file(s) for {info.num_workers} workers; every worker "
+                          f"reads it whole (token ratio unaffected, documents "
+                          f"repeat more). Add files or lower data.num_workers.",
+                          file=sys.stderr, flush=True)
+            self._files = files
         return self._files
 
     def _docs(self):
+        rng = random.Random(self.seed)
         while True:  # re-epoch forever
-            files = list(self._worker_shards())
+            files = list(self.files())
             if not files:
                 raise FileNotFoundError(
-                    f"no data files matched {self.globs}. Run scripts/download_data.py "
+                    f"no data files matched {self.source.globs} "
+                    f"(source {self.source.name!r}). Run scripts/download_data.py "
                     f"and scripts/train_bpe.py first (see README)."
                 )
-            random.shuffle(files)
+            rng.shuffle(files)
             for path in files:
                 for row in _read_any(path):
                     t = row.get(self.text_key)
@@ -165,7 +280,7 @@ class PackedPretrainDataset(IterableDataset):
     def _shuffled(self):
         buf: list = []
         target = max(1, self.shuffle_buffer)
-        rng = random.Random(self.seed)
+        rng = random.Random(self.seed + 7)
         for doc in self._docs():
             if doc is None:
                 # epoch boundary: if the whole corpus couldn't fill the buffer,
@@ -193,9 +308,72 @@ class PackedPretrainDataset(IterableDataset):
                 leftover = leftover[self.seq_len:]
 
     def __iter__(self):
-        # re-derive per worker/process so state isn't shared
-        for window in self._token_stream():
-            yield torch.from_numpy(window.astype(np.int64))
+        return self._token_stream()
+
+
+def _round_robin(weights: List[float]) -> Iterator[int]:
+    """Interleave source indices so the share of windows matches the weights.
+
+    Deficit scheduling: every step each source accrues its weight, the largest
+    deficit wins and pays 1 back. After n windows source i has fired exactly
+    floor(n*w_i) times, so a 0.5/0.5 mix is 50/50 at EVERY prefix, not merely
+    on average - and with no RNG, so the source sequence is identical on every
+    run and a resumed run continues on the same interleaving.
+
+    Weights are normalized here rather than assumed. The identity above only
+    holds when they sum to 1: with sum(w) < 1 the credits accrue slower than
+    the scheduler spends them and the higher weight takes everything, which is
+    a silent, very confusing failure mode.
+    """
+    total = float(sum(weights))
+    if total <= 0:
+        raise ValueError(f"_round_robin needs positive weights, got {weights}")
+    w = [float(x) / total for x in weights]
+    n = len(w)
+    credit = [0.0] * n
+    while True:
+        for i in range(n):
+            credit[i] += w[i]
+        best = 0
+        for i in range(1, n):
+            if credit[i] > credit[best]:
+                best = i
+        credit[best] -= 1.0
+        yield best
+
+
+class PackedPretrainDataset(IterableDataset):
+    """Yields [seq_len] long tensors of packed tokens. Infinite (re-epochs)."""
+
+    def __init__(self, globs: List[str], tokenizer, seq_len: int, text_key: str,
+                 shuffle_buffer: int = 50000, seed: int = 0, sources=None):
+        super().__init__()
+        # No mix -> one unnamed source over globs: byte-for-byte the old path.
+        self.sources = list(sources) if sources else [
+            Source(name="train", globs=list(globs))]
+        self.tokenizer = tokenizer
+        self.seq_len = seq_len
+        self.text_key = text_key
+        self.shuffle_buffer = shuffle_buffer
+        self.seed = seed
+
+    def _stream(self, source: Source, salt: int) -> _SourceStream:
+        info = get_worker_info()
+        wid = info.id if info is not None else 0
+        # per (worker, source) seed, so two workers never replay one stream
+        # and the same source in two runs is not correlated with another
+        seed = (self.seed * 1_000_003 + wid * 9_176 + salt * 7919) % (2 ** 31 - 1)
+        return _SourceStream(source, self.tokenizer, self.seq_len, self.text_key,
+                             self.shuffle_buffer, seed)
+
+    def __iter__(self):
+        its = [iter(self._stream(s, salt)) for salt, s in enumerate(self.sources)]
+        if len(its) == 1:
+            for window in its[0]:
+                yield torch.from_numpy(window.astype(np.int64))
+            return
+        for idx in _round_robin([s.weight for s in self.sources]):
+            yield torch.from_numpy(next(its[idx]).astype(np.int64))
 
 
 def build_heldout(globs: List[str], tokenizer, seq_len: int, text_key: str,

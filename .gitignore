@@ -18,6 +18,13 @@ env/
 ENV/
 .python-version
 
+# --- Sibling project: not part of this repo --------------------------------
+# lubriscraper/ (data collection + ninfer_distill orchestration) is parked here
+# on disk for convenience. It is a separate project and is NOT tracked here.
+# Ignoring the whole directory keeps `git status` clean and stops a stray
+# `git add -A` from pulling its corpora/checkpoints into this history.
+lubriscraper/
+
 # --- Packaging / build -----------------------------------------------------
 build/
 dist/

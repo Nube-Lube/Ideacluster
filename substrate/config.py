@@ -39,6 +39,13 @@ class DataConfig:
     num_workers: int = 0            # >0 shards files across workers
     heldout_windows: int = 256      # fixed eval set size (windows)
 
+    # ---- weighted mixing (see configs/sources.yaml and scripts/mix_data.py)
+    # mix maps a source NAME from the registry to a weight. Weights are
+    # normalized at load, so 0.5/0.5 and 5/1 mean the same thing. Empty mix =
+    # legacy single-corpus behaviour over train_glob.
+    sources_file: str = "configs/sources.yaml"
+    mix: Dict[str, float] = field(default_factory=dict)
+
 
 @dataclass
 class TrainConfig:
@@ -69,6 +76,11 @@ class TrainConfig:
     log_every: int = 50
     save_every: int = 5000
     keep_last_k: int = 2
+
+    # tensorboard: one event dir per run at <tb_dir>/<name> (same lifecycle as
+    # ckpts/<name>: resume re-opens the same dir, --name isolates runs)
+    tensorboard: bool = True           # false = no event files at all
+    tb_dir: str = "runs"               # view: tensorboard --logdir <tb_dir>
 
     seed: int = 1234
     out_dir: str = "ckpts"
@@ -128,6 +140,7 @@ def load_config(path: str) -> SubstrateConfig:
 
 def _validate(cfg: SubstrateConfig) -> None:
     m, t = cfg.model, cfg.train
+    d = cfg.data
     assert m.d_model % m.n_heads == 0, "d_model must divide n_heads"
     assert m.n_heads % m.n_kv_heads == 0, "n_heads must divide into n_kv_heads groups (GQA)"
     assert m.seq_len >= 64
@@ -135,6 +148,12 @@ def _validate(cfg: SubstrateConfig) -> None:
     if t.steps is None and t.tokens is None:
         raise ValueError("set train.steps or train.tokens")
     assert 0.0 <= t.min_lr_pct <= 1.0 and 0.0 <= t.warmup_pct < 0.5
+    # Mix weights are normalized at load time, so only the sign matters here;
+    # that the names actually exist is checked by require_train_data (the
+    # preflight) so config.py stays free of the sources-file dependency.
+    for name, w in (d.mix or {}).items():
+        if w <= 0:
+            raise ValueError(f"data.mix[{name!r}] must be > 0, got {w}")
 
 
 def config_stable_hash(cfg: SubstrateConfig) -> str:

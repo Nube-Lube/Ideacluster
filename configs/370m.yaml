@@ -13,10 +13,13 @@ data:
   heldout_glob: ["data/raw/fineweb-edu/sample/100BT/*.parquet"]
   shuffle_buffer: 50000
   heldout_windows: 128
+  mix:
+    fineweb-edu: 0.5
+    reddit-curated: 0.5
 train:
   micro_bs: 16
   grad_accum: 8          # eff. batch 128 x 1024 = 131k tok/step
-  steps: 30000           # 3.9B tokens; lower for shorter first runs
+  steps: 6000 #30000           # 3.9B tokens; lower for shorter first runs
   lr: 2.0e-3
   min_lr_pct: 0.1
   warmup_pct: 0.02

@@ -2,6 +2,7 @@
 AdamW, cosine schedule, heldout eval, atomic checkpoints with auto-resume."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import time
@@ -10,7 +11,8 @@ import numpy as np
 import torch
 
 from .config import SubstrateConfig, config_stable_hash
-from .data import PackedPretrainDataset, build_heldout, require_train_data
+from .data import (PackedPretrainDataset, build_heldout, mix_sources,
+                   require_train_data)
 from .model import build_model, count_params
 from .utils import lr_at, param_groups, set_seed, save_ckpt, latest_ckpt, load_ckpt
 
@@ -53,6 +55,22 @@ def eval_heldout(model, heldout, device, amp):
     return loss, float(np.exp(loss))
 
 
+def _tb_writer(cfg, quiet=False):
+    """SummaryWriter at <tb_dir>/<name>, or None (disabled or tensorboard missing)."""
+    if not cfg.train.tensorboard:
+        return None
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError as e:
+        if not quiet:
+            print(f"[trainer] tensorboard unavailable ({e}); "
+                  f"run: pip install tensorboard")
+        return None
+    logdir = os.path.join(cfg.train.tb_dir, cfg.name)
+    os.makedirs(logdir, exist_ok=True)
+    return SummaryWriter(logdir)
+
+
 def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
     # ---- preflight: fail in <1s with a readable report, before any GPU work
     require_train_data(cfg.data)
@@ -79,9 +97,14 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
     elif heldout is None and not quiet:
         print("[trainer] WARNING: heldout glob matched nothing - eval disabled")
 
+    sources = mix_sources(cfg.data)
+    if not quiet and len(sources) > 1:
+        print("[trainer] data mix (share of training tokens):")
+        for s in sorted(sources, key=lambda s: -s.weight):
+            print(f"    {s.weight:6.1%}  {s.name}")
     train_ds = PackedPretrainDataset(cfg.data.train_glob, tokenizer, cfg.model.seq_len,
                                      cfg.data.text_key, cfg.data.shuffle_buffer,
-                                     seed=cfg.train.seed)
+                                     seed=cfg.train.seed, sources=sources)
     loader = torch.utils.data.DataLoader(
         train_ds, batch_size=cfg.train.micro_bs, num_workers=cfg.data.num_workers,
         pin_memory=(device == "cuda"), drop_last=True,
@@ -103,7 +126,7 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
         payload = load_ckpt(last, model, opt)
         if payload.get("cfg_hash") != cfg_hash:
             print(f"[trainer] config changed since checkpoint ({last}); refusing to mix. "
-                  f"Delete {run_dir} or change run name.")
+                  f"Pass --new for a fresh run, or delete {run_dir}.")
             raise SystemExit(1)
         start_step = payload["step"] + 1
         if not quiet:
@@ -112,6 +135,15 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
     if not quiet:
         print(f"[trainer] total_steps={total_steps} "
               f"({per_step_tokens} tok/step, ~{total_steps * per_step_tokens / 1e9:.2f}B tokens)")
+
+    writer = _tb_writer(cfg, quiet)
+    if writer is not None:
+        if not quiet:
+            print(f"[trainer] tensorboard: {os.path.join(cfg.train.tb_dir, cfg.name)} "
+                  f"(view: tensorboard --logdir {cfg.train.tb_dir})", flush=True)
+        writer.add_text("config",
+                        "```json\n" + json.dumps(dataclasses.asdict(cfg),
+                                                 indent=2, default=str) + "\n```")
 
     model.train()
     it = iter(loader)
@@ -144,25 +176,41 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
             (loss / cfg.train.grad_accum).backward()
             accum_loss += loss.detach()
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
+        gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
         opt.step()
 
         loss_v = accum_loss.item() / cfg.train.grad_accum
         tokens_seen += per_step_tokens
         log.append({"step": step, "loss": loss_v, "lr": lr})
 
+        if writer is not None:
+            writer.add_scalar("train/loss", loss_v, step + 1)
+            writer.add_scalar("train/lr", lr, step + 1)
+            writer.add_scalar("train/grad_norm", float(gnorm), step + 1)
+            writer.add_scalar("train/tokens_seen", tokens_seen, step + 1)
+
         # ---- cadence
-        if (step + 1) % cfg.train.log_every == 0 and not quiet:
+        if (step + 1) % cfg.train.log_every == 0:
             el = time.time() - t0
             tps = (step + 1 - start_step) * per_step_tokens / el
-            print(f"step {step + 1:6d} | loss {loss_v:6.3f} | lr {lr:.2e} | "
-                  f"{tps:8.0f} tok/s | elapsed {el / 60:5.1f}m", flush=True)
+            if not quiet:
+                print(f"step {step + 1:6d} | loss {loss_v:6.3f} | lr {lr:.2e} | "
+                      f"{tps:8.0f} tok/s | elapsed {el / 60:5.1f}m", flush=True)
+            if writer is not None:
+                writer.add_scalar("train/tokens_per_sec", tps, step + 1)
+                writer.flush()  # bound event loss if the run is interrupted
 
         if (step + 1) % cfg.train.eval_every == 0 or step + 1 == total_steps:
             h, ppl = eval_heldout(model, heldout, device, amp)
-            if h is not None and not quiet:
-                print(f"  heldout loss {h:6.3f} | ppl {ppl:7.1f}", flush=True)
+            if h is not None:
+                if not quiet:
+                    print(f"  heldout loss {h:6.3f} | ppl {ppl:7.1f}", flush=True)
                 best_held = min(best_held, h)
+                if writer is not None:
+                    writer.add_scalar("eval/heldout_loss", h, step + 1)
+                    writer.add_scalar("eval/heldout_ppl", ppl, step + 1)
+                    writer.add_scalar("eval/best_heldout_loss", best_held, step + 1)
+                    writer.flush()
 
         if (step + 1) % cfg.train.save_every == 0 or step + 1 == total_steps:
             p = save_ckpt(run_dir, cfg.name, step + 1, model, opt, cfg,
@@ -170,6 +218,8 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
             if not quiet:
                 print(f"  saved {p}", flush=True)
 
+    if writer is not None:
+        writer.close()
     if not quiet:
         print(f"[trainer] done. best heldout loss: "
               f"{best_held if best_held < float('inf') else 'n/a'}")

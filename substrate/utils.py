@@ -76,6 +76,56 @@ def latest_ckpt(out_dir: str, name: str):
     return cands[-1] if cands else None
 
 
+def list_runs(out_dir: str, base: str):
+    """Existing run folders for `base`: [(index, run_name, run_dir)], sorted.
+
+    Numbered runs are `base-<n>` with index n; a legacy unnumbered folder
+    (`base`, from before per-run folders) gets index -1 and sorts first.
+    """
+    runs = []
+    if os.path.isdir(out_dir):
+        for entry in os.listdir(out_dir):
+            if not os.path.isdir(os.path.join(out_dir, entry)):
+                continue
+            if entry == base:
+                runs.append((-1, entry, os.path.join(out_dir, entry)))
+            elif entry.startswith(base + "-") and entry[len(base) + 1:].isdigit():
+                runs.append((int(entry[len(base) + 1:]), entry,
+                             os.path.join(out_dir, entry)))
+    runs.sort(key=lambda r: r[0])
+    return runs
+
+
+def resolve_run(out_dir: str, base: str, new: bool = False):
+    """Pick this training session's folder: (run_name, run_dir, resuming).
+
+    Default auto-resumes the latest existing run (the legacy unnumbered
+    folder counts when it is the only one); with no runs yet - or with
+    new=True - the next number after the highest existing is used
+    (`base-0` on an empty out_dir).
+    """
+    runs = list_runs(out_dir, base)
+    if runs and not new:
+        _, name, path = runs[-1]
+        return name, path, True
+    nxt = max((i for i, _, _ in runs if i >= 0), default=-1) + 1
+    name = f"{base}-{nxt}"
+    return name, os.path.join(out_dir, name), False
+
+
+def find_run_ckpt(out_dir: str, base: str, run=None):
+    """Latest checkpoint of run `base-<run>`, or of the newest run folder that
+    actually contains one. None if nothing matches."""
+    if run is not None:
+        name = f"{base}-{run}"
+        return latest_ckpt(os.path.join(out_dir, name), name)
+    for _, name, path in reversed(list_runs(out_dir, base)):
+        ck = latest_ckpt(path, name)
+        if ck:
+            return ck
+    return None
+
+
 def load_ckpt(path: str, model, optimizer=None):
     payload = torch.load(path, map_location="cpu", weights_only=False)
     target = model.module if hasattr(model, "module") else model
