@@ -68,7 +68,9 @@ config-hash guard does not fire - re-running with the same name silently
 *resumes* the latest run instead of starting fresh. Pass `--new` to start the
 next numbered folder (`180m-0`, `180m-1`, ...) for each sweep point, or keep
 using a distinct `--name` per sweep variant (`sweep05b`, `sweep1b`, ...) -
-folders and TensorBoard dirs number per name.
+folders and TensorBoard dirs number per name. Changing only `data.mix` does not
+trip the model config hash either, but it *is* caught by the mix guard below,
+which refuses a resume whose mix differs from the checkpoint's.
 
 **What to expect** (more tokens -> better text; don't panic at debug scale):
 
@@ -99,50 +101,94 @@ you never have to make them add to 1.0.
 REM what's registered, and how much data is really behind each source
 python scripts\mix_data.py
 
-REM 50/50 against the 370m run's token budget, with the epoch cost reported
-python scripts\mix_data.py --mix fineweb-edu=0.5,reddit-curated=0.5 --config configs\370m.yaml
+REM the shipped 67/33 ratio against the 370m run's token budget
+python scripts\mix_data.py --mix fineweb-edu=0.67,reddit-curated=0.33 --config configs\370m.yaml
 
-REM write it into the config (prints a diff first; --write applies)
-python scripts\mix_data.py --mix fineweb-edu=0.5,reddit-curated=0.5 ^
+REM write a different ratio into the config (prints a diff first; --write applies)
+python scripts\mix_data.py --mix fineweb-edu=0.8,reddit-curated=0.2 ^
                            --config configs\370m.yaml --apply configs\370m.yaml --write
 ```
 
-`configs/370m.yaml` ships with `fineweb-edu: 0.5, reddit-curated: 0.5`. An empty
-`mix:` falls back to the old single-corpus `train_glob` behaviour, so every
-other config is unaffected.
+`configs/370m.yaml` ships with `fineweb-edu: 0.67, reddit-curated: 0.33`. An
+empty `mix:` falls back to the old single-corpus `train_glob` behaviour, so
+every other config is unaffected.
 
 **A weight is a claim about data you may not have.** A source smaller than its
 share of the budget silently re-epochs - the run starts fine and just trains
 the same documents over and over - so `mix_data.py` prints an epoch count per
 source and flags anything past `--max-epochs` (default 1.0). As shipped:
 
-| source | docs | ~tokens | at 50% of a 786M-token run |
+| source | docs | ~tokens | at 67/33 of a 786M-token run |
 |---|---|---|---|
-| fineweb-edu | 4.35M | 5.6B | 0.07 epochs - fine |
-| reddit-curated | 294,751 | 81.6M | **~5.0 epochs** |
+| fineweb-edu | 4.35M | 5.6B | 0.09 epochs - fine |
+| reddit-curated | 288,879 | 92.6M | **~2.8 epochs** |
 
-**Measured, from the first real month (2026-03):**
+The curated count excludes a 2% held-out slice (below).
+
+**Measured, from the first real month (2026-03), at `--min-comment-score 4`:**
 
 | stage | scanned | kept |
 |---|---|---|
 | 1 - submissions | 45,737,584 posts | 279,341 (0.61%) |
-| 2 - comments | 339,413,472 comments | 450,428 of 5,434,981 matched (8.3%) |
-| 3 - assemble | - | 279,341 records: **35,838 conversation**, 243,503 document |
+| 2 - comments | 339,413,472 comments | 1,046,175 of 5,434,981 matched (19.3%) |
+| 3 - assemble | - | 279,341 records: **62,178 conversation**, 217,163 document |
 
-**78.0M tokens in 21.6 min** (stage 1) + ~25 min (stage 2), from one month of
-68.40 GB of dumps. Extrapolates to **~6 months of dumps for 393M tokens** at
-this ratio - about **410 GB downloaded** in total.
+**90.9M tokens in ~42 min** (stage 1 ~19 min, stage 2 ~23 min) from 68.40 GB of
+dumps. ~4 more months reach 393M tokens, i.e. ~275 GB more downloading.
 
-Note the split: comments are only **~13.6M of the 78M tokens (~17%)** - posts
-still dominate, because `--min-comment-score 10` lets through just 8.3% of the
-comments that match a kept post, and only 62,381 of 279,341 posts end up with
-any answer at all. If comments should be the bulk of the corpus (they are what
-the distillation work consumes), the levers are `--min-comment-score` and
-`--comments-per-post`, both of which can be re-run over the same dumps without
-downloading again.
+Comment volume responds steeply to `--min-comment-score`:
 
-The 50/50 mix is correct but still repeats the reddit half ~5x until more
-months land.
+| `--min-comment-score` | comments kept | conversations | total tokens | comment share |
+|---|---|---|---|---|
+| 10 (default) | 450,428 | 35,838 | 78.0M | ~15% |
+| **4** | **1,046,175** | **62,178** | **90.9M** | **~27%** |
+
+Posts still dominate (~73%), and `--comments-per-post 15` is **not** the
+binding constraint - answered posts average only 5.3 answers each, so raising
+the cap changes nothing. The live lever is `--min-comment-score`; drop it to 1
+if comments should outnumber post text.
+
+The mix is correct but still repeats the reddit half ~2.8x until more months
+land. At this budget the 786M tokens are only **2.12 tokens/param** against
+Chinchilla's ~20, so the run is ~10x under-trained in absolute terms - which is
+why a few extra epochs are far from the binding constraint. Adding unique data
+is worth much more than avoiding the passes; see the mix table above for the
+epoch cost of any other ratio.
+
+### Measuring the reddit half
+
+Every config's `heldout_glob` points at FineWeb, so the training-time
+`heldout loss` only ever measures the web half. With a third of the tokens
+coming from reddit that is a real blind spot - memorisation of the reddit
+corpus would show up nowhere in the logs.
+
+`scripts/split_heldout.py` moves a deterministic 2% slice of the curated corpus
+out of `data/raw/reddit/` and into `data/heldout/reddit/`:
+
+```cmd
+python scripts\split_heldout.py                  # 2% (default)
+python scripts\split_heldout.py --fraction 0.05
+python scripts\split_heldout.py --dry-run
+```
+
+It **removes** those docs from the source files rather than copying them aside,
+because other configs use the catch-all `data/raw/**/*.jsonl` glob and a heldout
+file parked inside `data/raw` would leak straight back into training. Selection
+is a hash of the post id, so it is stable across runs and picks the same
+documents every time; re-running after collecting a new month just adds that
+month's slice. Verified: 0 id overlap between the two sets.
+
+Then measure it alongside the built-in one:
+
+```cmd
+python scripts\eval.py --config configs\370m.yaml                       # FineWeb
+python scripts\eval.py --config configs\370m.yaml ^
+    --data "data\heldout\reddit\*.jsonl" --windows 128                  # Reddit
+```
+
+If FineWeb loss keeps falling while reddit loss stalls or climbs, the reddit
+share is being memorised rather than learned - lower the weight or collect more
+months.
 
 ## Collecting curated Reddit
 
@@ -170,7 +216,8 @@ REM    in data\raw\reddit\dumps\ with their exact names
 
 REM 3. filter it into data\raw\reddit\, then delete the ~62 GB of dumps
 python lubriscraper\pipeline\reddit_bulk.py --months 2026-03 ^
-    --profile curated-list-only --tag reddit-curated --delete-after-filter
+    --profile curated-list-only --tag reddit-curated --min-comment-score 4 ^
+    --delete-after-filter
 ```
 
 Several months in one go, stopping once the token target is met:
@@ -178,8 +225,8 @@ Several months in one go, stopping once the token target is met:
 ```cmd
 python lubriscraper\pipeline\reddit_bulk.py ^
     --months 2026-03,2026-02,2026-01,2025-12,2025-11,2025-10 ^
-    --profile curated-list-only --tag reddit-curated --target-tokens 400M ^
-    --delete-after-filter
+    --profile curated-list-only --tag reddit-curated --min-comment-score 4 ^
+    --target-tokens 400M --delete-after-filter
 ```
 
 `--target-tokens` accepts `400M`/`2_500_000`; the loop reports cumulative yield
@@ -191,10 +238,11 @@ Both `.zst` and plain `.jsonl` dumps are accepted, so small fixtures work too.
 filtered, so peak disk is **one month (~47 GB)** rather than the whole run. But
 **keep the dumps until you are happy with the filter settings** - re-running
 with different comment thresholds is then free, and re-downloading 68 GB is
-not. Measured total for 6 months: ~410 GB downloaded, peak disk ~70 GB.
-Endurance counts bytes written and deleting costs nothing, so ~410 GB is ~0.07%
-of a 1 TB drive's 600 TBW rating - wear is a non-issue. Free space is the real
-constraint.
+not (this is how the `--min-comment-score` table above was produced, twice over
+the same dumps). Measured total for 5 months: ~340 GB downloaded, peak disk
+~70 GB. Endurance counts bytes written and deleting costs nothing, so ~340 GB
+is ~0.06% of a 1 TB drive's 600 TBW rating - wear is a non-issue. Free space is
+the real constraint.
 
 ### Why `--profile curated-list-only`
 
@@ -239,10 +287,13 @@ configs/            debug.yaml / 370m.yaml / 1.4b.yaml
 configs/sources.yaml  named data sources for weighted mixing (data.mix)
 scripts/            train.py, train_bpe.py, download_data.py, smoke_test.py,
                     generate.py (sampling + KV selftest), eval.py (held-out loss),
-                    mix_data.py (weigh + combine corpora)
+                    mix_data.py (weigh + combine corpora),
+                    split_heldout.py (2% curated hold-out for reddit eval),
+                    test_resume.py (run selection + mix resume guard)
 data/raw/           put .jsonl or .parquet anywhere under here (any depth)
 data/raw/reddit/    dumps/ = raw Arctic Shift .zst (not trainable);
-                    reddit-*.jsonl = the built corpora
+                    reddit-curated_*.jsonl = the built corpora
+data/heldout/reddit/ curated docs held out of training (reddit eval set)
 data/smoke/         synthetic corpus for the smoke test
 ckpts/              per-run folders ckpts/<name>-<n> (180m-0, 180m-1, ...);
                     re-run auto-resumes the latest, --new starts the next number
@@ -275,6 +326,38 @@ if you change it.
   still isolates differently-named experiments). `keep_last_k` pruning applies
   *within* a folder, so earlier runs are never touched. A changed model config
   is refused on resume (config hash mismatch) - pass `--new`.
+- **Choosing WHICH run to resume**: once a newer run exists, the default always
+  picks it, so older runs need `--run`. `-1` is the legacy unnumbered folder
+  (`ckpts\sub180m`), then `0`, `1`, ... See the table with `--list-runs`:
+
+  ```cmd
+  python scripts\train.py --config configs\180m.yaml --list-runs
+  ```
+
+```
+    --run  -1  sub180m      step 12,000    (unrecorded - pre-mix-era)
+    --run   0  sub180m-0    step  6,002    fineweb-edu 67% / reddit-curated 33%
+  ```
+
+- **Resuming runs that used different data mixes**: the model config hash does
+  not see the data, so every checkpoint also records the mix it was trained on
+  and a resume with a *different* mix is refused (both are printed). Pass the
+  right one per run with `--mix`, so one config can drive several runs:
+
+  ```cmd
+  REM continue the 100% fineweb run (sub180m, step 12000). It predates mix
+  REM recording, so the first resume needs --assume-mix.
+  python scripts\train.py --config configs\180m.yaml --run -1 ^
+      --mix fineweb-edu=1.0 --assume-mix
+
+  REM continue the 67/33 run (sub180m-0) - its mix is recorded, so it just works
+  python scripts\train.py --config configs\180m.yaml --run 0
+  ```
+
+  Checkpoints written before this was added record no mix; resuming one needs
+  `--assume-mix` to adopt the current mix (recorded from then on) or the
+  correct `--mix`. Once a run has been stamped, every later resume of it is
+  checked automatically.
 - **Watch**: `step | loss | lr | tok/s` every 50 steps; `heldout loss | ppl` at
   eval intervals. Loss ~10.5 at init; <3.5 within the first hour on 370m.
 - **TensorBoard**: every run also writes `runs\<name>-<n>` beside

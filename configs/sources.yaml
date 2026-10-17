@@ -22,8 +22,10 @@ sources:
       Reddit restricted to the curated 1457-subreddit list, built with
       --profile curated-list-only (the subreddit allowlist is the ONLY quality
       gate; the 100/25 score floors and the >=20 comment floor are off, and
-      unverified '?' subs are kept). A full month yields ~60M post-tokens;
-      the local 2026-01 slice alone gives ~3.6M. Rebuild or extend with:
+      unverified '?' subs are kept) at --min-comment-score 4. 2026-03 yields
+      90.9M tokens (62,178 conversation / 217,163 document); ~4 more months
+      reach 400M. Rebuild or extend with:
       python pipeline/reddit_bulk.py --months 2026-03,2026-02 --profile
-      curated-list-only --tag reddit-curated --delete-after-filter
+      curated-list-only --min-comment-score 4 --tag reddit-curated
+      --delete-after-filter
     globs: ["data/raw/reddit/reddit-curated_*.jsonl"]

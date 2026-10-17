@@ -55,6 +55,10 @@ def save_ckpt(out_dir: str, name: str, step: int, model, optimizer, cfg, extra=N
         "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
         "cfg_hash": extra.get("cfg_hash") if extra else None,
     }
+    # merge everything else too, so callers can record anything they need to
+    # recognise this checkpoint later (e.g. the data mix)
+    if extra:
+        payload.update(extra)
     tmp = path + ".tmp"
     torch.save(payload, tmp)
     os.replace(tmp, path)  # atomic: never a half-written "latest"
@@ -96,15 +100,27 @@ def list_runs(out_dir: str, base: str):
     return runs
 
 
-def resolve_run(out_dir: str, base: str, new: bool = False):
+def resolve_run(out_dir: str, base: str, new: bool = False, run: int | None = None):
     """Pick this training session's folder: (run_name, run_dir, resuming).
 
     Default auto-resumes the latest existing run (the legacy unnumbered
     folder counts when it is the only one); with no runs yet - or with
     new=True - the next number after the highest existing is used
     (`base-0` on an empty out_dir).
+
+    run=<index> selects one explicitly, so you can resume an older run once a
+    newer one exists: -1 is the legacy unnumbered folder, 0 is `base-0`, etc.
     """
     runs = list_runs(out_dir, base)
+    if run is not None:
+        for i, name, path in runs:
+            if i == run:
+                return name, path, True
+        avail = ", ".join(f"{i} = {name}" for i, name, _ in runs) or "(none exist yet)"
+        raise SystemExit(
+            f"no run with index {run} for base {base!r} under {out_dir}.\n"
+            f"  available: {avail}\n"
+            f"  (list them with: python scripts\\train.py --config <cfg> --list-runs)")
     if runs and not new:
         _, name, path = runs[-1]
         return name, path, True

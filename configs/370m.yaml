@@ -14,8 +14,8 @@ data:
   shuffle_buffer: 50000
   heldout_windows: 128
   mix:
-    fineweb-edu: 0.5
-    reddit-curated: 0.5
+    fineweb-edu: 0.67
+    reddit-curated: 0.33
 train:
   micro_bs: 16
   grad_accum: 8          # eff. batch 128 x 1024 = 131k tok/step
@@ -29,5 +29,5 @@ train:
   compile: false         # try true on the 5090; can give 1.2-1.4x
   eval_every: 1000
   log_every: 50
-  save_every: 2000
+  save_every: 200
   seed: 1234

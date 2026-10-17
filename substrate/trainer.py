@@ -55,6 +55,15 @@ def eval_heldout(model, heldout, device, amp):
     return loss, float(np.exp(loss))
 
 
+def _fmt_mix(mix) -> str:
+    """'fineweb-edu 67% / reddit-curated 33%' for one-line reporting."""
+    if not mix:
+        return "(no mix - single corpus over train_glob)"
+    total = sum(mix.values()) or 1.0
+    return " / ".join(f"{k} {100*v/total:.0f}%" for k, v in
+                      sorted(mix.items(), key=lambda kv: -kv[1]))
+
+
 def _tb_writer(cfg, quiet=False):
     """SummaryWriter at <tb_dir>/<name>, or None (disabled or tensorboard missing)."""
     if not cfg.train.tensorboard:
@@ -122,11 +131,40 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
     start_step = 0
     last = latest_ckpt(run_dir, cfg.name)
     cfg_hash = config_stable_hash(cfg)
+    # What the data mix actually IS this session, recorded in the checkpoint so
+    # a resume can't silently swap corpora. The config hash only covers the
+    # model, so without this two runs of the same config are indistinguishable.
+    want_mix = {s.name: round(s.weight, 6) for s in sources}
+    ckpt_extra = {"cfg_hash": cfg_hash, "data_mix": want_mix,
+                  "data_train_glob": list(cfg.data.train_glob)}
     if last:
         payload = load_ckpt(last, model, opt)
         if payload.get("cfg_hash") != cfg_hash:
             print(f"[trainer] config changed since checkpoint ({last}); refusing to mix. "
                   f"Pass --new for a fresh run, or delete {run_dir}.")
+            raise SystemExit(1)
+        had_mix = payload.get("data_mix")
+        if had_mix is None and not getattr(cfg, "assume_mix", False):
+            # This checkpoint was written before the mix was recorded, so we
+            # cannot prove the corpus matches. Refuse rather than risk
+            # continuing a run on a different dataset than it started with.
+            print(f"[trainer] {last} predates mix recording, so its corpus is "
+                  f"unknown.\n"
+                  f"    continuing would train it on THIS run's mix "
+                  f"({_fmt_mix(want_mix)}), which may not be what it used.\n"
+                  f"  If you know it used this mix, re-run with --assume-mix "
+                  f"(it gets recorded from here on).\n"
+                  f"  Otherwise pass --mix with the mix it actually used.")
+            raise SystemExit(1)
+        if had_mix is None:
+            print(f"[trainer] --assume-mix: adopting {_fmt_mix(want_mix)} for "
+                  f"{last}; it will be recorded in every checkpoint from now on.")
+        elif {k: round(float(v), 6) for k, v in had_mix.items()} != want_mix:
+            print(f"[trainer] data mix changed since checkpoint ({last}); refusing.\n"
+                  f"    checkpoint: {_fmt_mix(had_mix)}\n"
+                  f"    config:     {_fmt_mix(want_mix)}\n"
+                  f"  Resume it with its original mix (--mix ...), or pass "
+                  f"--new to start a fresh run.")
             raise SystemExit(1)
         start_step = payload["step"] + 1
         if not quiet:
@@ -213,8 +251,7 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
                     writer.flush()
 
         if (step + 1) % cfg.train.save_every == 0 or step + 1 == total_steps:
-            p = save_ckpt(run_dir, cfg.name, step + 1, model, opt, cfg,
-                          {"cfg_hash": cfg_hash})
+            p = save_ckpt(run_dir, cfg.name, step + 1, model, opt, cfg, ckpt_extra)
             if not quiet:
                 print(f"  saved {p}", flush=True)
 
