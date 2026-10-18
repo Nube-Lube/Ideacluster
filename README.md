@@ -358,6 +358,11 @@ if you change it.
   `--assume-mix` to adopt the current mix (recorded from then on) or the
   correct `--mix`. Once a run has been stamped, every later resume of it is
   checked automatically.
+- **Ctrl+C pauses cleanly**: press Ctrl+C once and the run finishes its current
+  step, saves a checkpoint (with the mix recorded) and exits - re-running the
+  same command resumes from there. A second Ctrl+C force-quits as before, and
+  either way you only ever lose steps back to the last periodic checkpoint
+  (`keep_last_k` pruning still applies).
 - **Watch**: `step | loss | lr | tok/s` every 50 steps; `heldout loss | ppl` at
   eval intervals. Loss ~10.5 at init; <3.5 within the first hour on 370m.
 - **TensorBoard**: every run also writes `runs\<name>-<n>` beside

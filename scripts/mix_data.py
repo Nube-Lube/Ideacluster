@@ -38,6 +38,7 @@ import sys
 
 import _bootstrap  # noqa: F401 - locates the substrate package
 
+from lubriscraper.pipeline.reddit_bulk import magnet, print_magnets
 from substrate.data import Source, _iter_files, load_sources, resolve_mix
 
 CHARS_PER_TOKEN = 3.9   # ByteLevel BPE; matches CHARS_PER_TOKEN in
@@ -177,6 +178,8 @@ def main() -> int:
         description="Mix named data sources by weight; report the epoch cost.")
     ap.add_argument("--mix", default=None,
                     help="NAME=W[,NAME=W...] (weights need not sum to 1)")
+    ap.add_argument("--print-magnet", metavar="MONTHS",
+                    help="print torrent magnet links for the given months and exit")
     ap.add_argument("--config", default=None,
                     help="config to read the token budget from")
     ap.add_argument("--budget-tokens", type=int, default=None)
@@ -188,6 +191,10 @@ def main() -> int:
                     help="flag any source needing more than this many passes (def 1.0)")
     ap.add_argument("--sources-file", default="configs/sources.yaml")
     args = ap.parse_args()
+
+    if args.print_magnet:
+        return print_magnets([m.strip() for m in args.print_magnet.split(",")
+                              if m.strip()])
 
     reg = load_sources(args.sources_file)
 

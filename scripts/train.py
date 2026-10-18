@@ -120,7 +120,12 @@ def main():
         if existing:
             print(f"[train] other runs exist: {', '.join(existing)} - "
                   f"re-run without --new to resume the latest")
-    fit(cfg, tok)
+    try:
+        fit(cfg, tok)
+    except KeyboardInterrupt:
+        print("[train] force-quit (two Ctrl+C) - last saved checkpoint kept",
+              flush=True)
+        raise SystemExit(130)
 
 
 if __name__ == "__main__":

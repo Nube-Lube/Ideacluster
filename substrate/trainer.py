@@ -13,6 +13,7 @@ import torch
 from .config import SubstrateConfig, config_stable_hash
 from .data import (PackedPretrainDataset, build_heldout, mix_sources,
                    require_train_data)
+from .graceful import InterruptGuard
 from .model import build_model, count_params
 from .utils import lr_at, param_groups, set_seed, save_ckpt, latest_ckpt, load_ckpt
 
@@ -80,7 +81,7 @@ def _tb_writer(cfg, quiet=False):
     return SummaryWriter(logdir)
 
 
-def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
+def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
     # ---- preflight: fail in <1s with a readable report, before any GPU work
     require_train_data(cfg.data)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -190,7 +191,17 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
     best_held = float("inf")
     log = []
 
+    guard = interrupt if interrupt is not None else InterruptGuard(quiet=quiet)
+    guard.install()
+    paused = False
+
     for step in range(start_step, total_steps):
+        if guard.requested:
+            p = save_ckpt(run_dir, cfg.name, step, model, opt, cfg, ckpt_extra)
+            if not quiet:
+                print(f"  saved {p}", flush=True)
+            paused = True
+            break
         lr = lr_at(step, total_steps, cfg.train)
         for g in opt.param_groups:
             g["lr"] = lr
@@ -255,9 +266,15 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False):
             if not quiet:
                 print(f"  saved {p}", flush=True)
 
+    guard.restore()
     if writer is not None:
         writer.close()
     if not quiet:
-        print(f"[trainer] done. best heldout loss: "
-              f"{best_held if best_held < float('inf') else 'n/a'}")
+        if paused:
+            print(f"[trainer] paused cleanly at step {start_step + len(log)} "
+                  f"({os.path.basename(p)}); re-run this command to resume "
+                  f"from there", flush=True)
+        else:
+            print(f"[trainer] done. best heldout loss: "
+                  f"{best_held if best_held < float('inf') else 'n/a'}")
     return model, log

@@ -138,6 +138,29 @@ def main() -> int:
         check(os.path.isfile(os.path.join(bare if False else cfg6.train.out_dir,
                                           "fresh", "fresh_step00000006.pt")),
               "a brand-new run saves normally")
+
+        print("\n[7] Ctrl+C pause: interrupt flag saves mid-run and is resumable")
+        from substrate.graceful import InterruptGuard
+        guard = InterruptGuard(quiet=True)
+        guard.install()
+        guard.requested = True          # as if Ctrl+C arrived before step 1
+        cfg7 = tiny_cfg("g", os.path.join(tmp, "c4"), {"fineweb-edu": 1.0},
+                        steps=8, save_every=1000)
+        fit(cfg7, tok, quiet=True, interrupt=guard)
+        guard.requested = False         # no new Ctrl+C: the resumed run finishes
+        cfg8 = tiny_cfg("g", os.path.join(tmp, "c4"), {"fineweb-edu": 1.0},
+                        steps=8, save_every=1000)
+        fit(cfg8, tok, quiet=True, interrupt=guard)
+        p7 = os.path.join(cfg7.train.out_dir, "g", "g_step00000000.pt")
+        p8 = os.path.join(cfg8.train.out_dir, "g", "g_step00000008.pt")
+        import torch as t7
+        pl7 = (t7.load(p7, map_location="cpu", weights_only=False)
+               if os.path.isfile(p7) else {})
+        check(os.path.isfile(p7), "pause wrote a checkpoint at the current step")
+        check(pl7.get("data_mix") == {"fineweb-edu": 1.0},
+              "pause checkpoint records the data mix")
+        check(os.path.isfile(p8),
+              "re-running after a pause resumes past the guard and completes")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
