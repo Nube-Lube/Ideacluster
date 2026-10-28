@@ -46,6 +46,13 @@ class DataConfig:
     sources_file: str = "configs/sources.yaml"
     mix: Dict[str, float] = field(default_factory=dict)
 
+    # ---- SFT stage (empty sft_chat_glob = plain pretraining mode)
+    # chat rows are loss-masked turn pairs (scripts/sft_data.py); doc rows are
+    # plain packed prose from train_glob, blended to fight forgetting.
+    sft_chat_glob: List[str] = field(default_factory=list)
+    sft_chat_share: float = 0.7
+    sft_chat_len: int = 512
+
 
 @dataclass
 class TrainConfig:
@@ -84,6 +91,9 @@ class TrainConfig:
 
     seed: int = 1234
     out_dir: str = "ckpts"
+
+    # --init-from <ckpt>: load model WEIGHTS only into a fresh run (SFT start)
+    init_from: Optional[str] = None
 
 
 @dataclass

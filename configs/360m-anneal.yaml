@@ -1,0 +1,40 @@
+name: sub360m-anneal
+tokenizer: tokenizer.json
+model:
+  d_model: 864
+  n_layers: 36
+  n_heads: 16
+  n_kv_heads: 4         # GQA g=4
+  seq_len: 4096
+  vocab_size: 32768
+  ffn: dense
+data:
+  # Docs are unused at sft_chat_share 1.0; this glob only satisfies the
+  # preflight check and supplies the heldout eval set.
+  train_glob: ["data/raw/fineweb-edu/sample/100BT/*.parquet"]
+  heldout_glob: ["data/raw/fineweb-edu/sample/100BT/*.parquet"]
+  shuffle_buffer: 20000
+  heldout_windows: 128
+  # Natural Reasoning as masked chat: loss only on the assistant answer.
+  sft_chat_glob: ["data/sft/natural_reasoning.jsonl"]
+  sft_chat_share: 1.0
+  sft_chat_len: 4096    # keeps every NR row (only ~0.1% exceed 4096 tokens)
+train:
+  micro_bs: 4
+  grad_accum: 8         # 32 rows/step; padded batches average ~1,319 tok
+  # SFTPackDataset pads each batch to its longest row, so this is NOT
+  # micro_bs*grad_accum*4096 = 131k.  Measured mean is ~41.8k tok/step:
+  # 24,600 steps ~= 1.03B positions.  That is ~0.7 epoch of unique NR rows;
+  # use 34,700 for one full pass (~1.45B positions with padding).
+  steps: 24600
+  lr: 2.0e-4            # ~1/10 of the base run's LR
+  min_lr_pct: 0.1
+  warmup_pct: 0.02
+  weight_decay: 0.1
+  bf16: true
+  grad_ckpt: true
+  compile: false
+  eval_every: 1000
+  log_every: 50
+  save_every: 1000
+  seed: 1234

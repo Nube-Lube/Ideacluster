@@ -279,17 +279,116 @@ token ratio still holds (each worker emits its full weighted share) but the
 documents repeat a bit more, and the loader prints a `[data]` note saying so.
 Single-file sources hit this at `num_workers > 1`.
 
+## SFT: making it conversational
+
+Turns the base model into a chat model (single-turn Q&A trained from the
+reddit corpus). The template uses plain-text role labels + the existing
+`<eos>` document terminator (no tokenizer changes, the pretrained checkpoint
+stays fully usable):
+
+```
+User: <post title + body>
+Assistant: <top-score comment><eos>
+     ^^^^^^^^^^^^^^^^^^^^^^^^^ only these tokens get gradient (prompt is -100)
+```
+
+1. **Emit QA pairs from a month's dumps** (needs those dumps on disk; one scan
+   pass per month, ~20.7k pairs from 2026-03):
+
+   ```cmd
+   python lubriscraper\pipeline\reddit_bulk.py --dumps data\raw\reddit\dumps ^
+       --months 2026-03 --profile curated-list-only --min-comment-score 4 ^
+       --tag reddit-curated --emit-sft data\sft\chat
+   ```
+
+   Filters: question posts only, assistant = top-score comment >= 20 score /
+   60 chars, prompt capped at 4k chars, answer at 3k. Edit with
+   `--min-sft-score` etc.
+
+2. **Aggregate chunks -> one train file** (dropping heldout post ids):
+
+   ```cmd
+   python scripts\sft_data.py
+   ```
+
+   Writes `data\sft\sft-chat.jsonl`. The config globs `data\sft\sft-*.jsonl` -
+   the raw `reddit_bulk` chunks (`chat_*.jsonl`) are NOT in the canonical
+   format and still contain held-out post ids, so they must never be globbed.
+
+3. **Add external chat sources** (optional, but the local corpus alone is thin:
+   one month, ~20.7k pairs, 4.3M trainable tokens). Download the Tier B
+   sources listed in `credits.md`, then convert them to the canonical format:
+
+   ```cmd
+   python scripts\sft_convert.py            # writes data\sft\sft-eli5.jsonl,
+                                            #   sft-shp.jsonl, sft-smoltalk2.jsonl
+   python scripts\sft_convert.py --dry-run  # report only, write nothing
+   ```
+
+   The source is detected from the columns, not the folder name. Rows are
+   reduced to one exchange (first user turn + the first assistant turn after
+   it), deduped by a sha1 of the record body, and excluded if their post id is
+   in the reddit heldout split. `--emit-pref` also writes
+   `data\sft\pref\sft-shp-pref.jsonl` (prompt/chosen/rejected) for a later DPO
+   stage. `scripts\test_sft_convert.py` covers the three schemas on synthetic
+   fixtures - no download needed.
+
+4. **Start the SFT run from the pretrained weights:**
+
+   ```cmd
+   python scripts\train.py --config configs\180m-sft.yaml ^
+       --init-from ckpts\sub180m-0\sub180m-0_step00028000.pt
+   ```
+
+   `configs/180m-sft.yaml` mixes ~70% masked chat rows with ~30% unmasked
+   document continuation (packed prose from the same corpora) to fight
+   catastrophic forgetting. 1500 steps ~= 3 epochs over the ~5.9M-token chat
+   share; ~20 min on the 5090. Ctrl+C pause, mix-recorded resume guard and
+   `--list-runs` all work identically for the SFT run (`sub180m-chat-0`, ...).
+
+   **`sft_chat_share` is a share of ROWS, not of tokens.** A chat row is
+   ~220 tokens (70% of it masked) while a doc row is a full 1024-token
+   window, so `0.7` rows is ~34% of the real tokens and ~13% of the
+   supervised ones - the SFT is mostly continued pretraining. Raise the
+   chat corpus first, then re-tune the share.
+
+5. **Chat with it:**
+
+   ```cmd
+   python scripts\chat.py --config configs\180m-sft.yaml
+   ```
+
+   `/quit` exits; tune with `--temperature/--top-k/--top-p/--max-new`. The
+   model stops itself by emitting `<eos>`; an immediate `<eos>` prints as
+   "(predicted <eos> immediately)".
+
+6. **Check for forgetting**: compare heldout eval before/after the SFT run
+   (`scripts\eval.py` on both the fineweb heldout glob and
+   `data\heldout\reddit\*.jsonl`); the blended doc share + 3-epoch budget
+   keeps the drift small. `scripts\test_sft.py` covers the dataset masking
+   (prompt -100), init-from weight transfer, and the SFT resume guard.
+
+   Note that the default `heldout_glob` points inside `data\raw`, i.e. at
+   files the model also trains on - it measures train loss, not held-out
+   loss. Move one file out of the train glob before trusting the number.
+
 ## Layout
 
 ```
 substrate/          the package (model, data, trainer, config, tokenizer, ffns)
 configs/            debug.yaml / 370m.yaml / 1.4b.yaml
+credits.md          every external corpus/model used, with license + citation
 configs/sources.yaml  named data sources for weighted mixing (data.mix)
 scripts/            train.py, train_bpe.py, download_data.py, smoke_test.py,
                     generate.py (sampling + KV selftest), eval.py (held-out loss),
                     mix_data.py (weigh + combine corpora),
                     split_heldout.py (2% curated hold-out for reddit eval),
+                    sft_data.py (reddit QA -> canonical SFT jsonl),
+                    sft_convert.py (HF datasets -> canonical SFT jsonl),
                     test_resume.py (run selection + mix resume guard)
+data/sft/           src/ = downloaded HF datasets, sft-*.jsonl = canonical
+                    chat rows (the only files sft_chat_glob may match),
+                    pref/ = prompt/chosen/rejected for a DPO stage
 data/raw/           put .jsonl or .parquet anywhere under here (any depth)
 data/raw/reddit/    dumps/ = raw Arctic Shift .zst (not trainable);
                     reddit-curated_*.jsonl = the built corpora

@@ -11,8 +11,8 @@ import numpy as np
 import torch
 
 from .config import SubstrateConfig, config_stable_hash
-from .data import (PackedPretrainDataset, build_heldout, mix_sources,
-                   require_train_data)
+from .data import (PackedPretrainDataset, SFTPackDataset, build_heldout,
+                   mix_sources, require_train_data, sft_collate, _iter_files)
 from .graceful import InterruptGuard
 from .model import build_model, count_params
 from .utils import lr_at, param_groups, set_seed, save_ckpt, latest_ckpt, load_ckpt
@@ -84,6 +84,17 @@ def _tb_writer(cfg, quiet=False):
 def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
     # ---- preflight: fail in <1s with a readable report, before any GPU work
     require_train_data(cfg.data)
+    sft_mode = bool(cfg.data.sft_chat_glob)
+    if sft_mode:
+        chat_files = _iter_files(cfg.data.sft_chat_glob)
+        if not chat_files:
+            print(f"[trainer] SFT chat globs matched no files: "
+                  f"{cfg.data.sft_chat_glob}\n"
+                  f"  build them first: see the SFT section of the README")
+            raise SystemExit(2)
+        if not quiet:
+            print(f"[trainer] sft mode: {len(chat_files)} chat file(s), "
+                  f"chat share {cfg.data.sft_chat_share:.0%}")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     amp = cfg.train.bf16 and device == "cuda"
     set_seed(cfg.train.seed)
@@ -107,18 +118,31 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
     elif heldout is None and not quiet:
         print("[trainer] WARNING: heldout glob matched nothing - eval disabled")
 
-    sources = mix_sources(cfg.data)
-    if not quiet and len(sources) > 1:
-        print("[trainer] data mix (share of training tokens):")
-        for s in sorted(sources, key=lambda s: -s.weight):
-            print(f"    {s.weight:6.1%}  {s.name}")
-    train_ds = PackedPretrainDataset(cfg.data.train_glob, tokenizer, cfg.model.seq_len,
-                                     cfg.data.text_key, cfg.data.shuffle_buffer,
-                                     seed=cfg.train.seed, sources=sources)
-    loader = torch.utils.data.DataLoader(
-        train_ds, batch_size=cfg.train.micro_bs, num_workers=cfg.data.num_workers,
-        pin_memory=(device == "cuda"), drop_last=True,
-        persistent_workers=cfg.data.num_workers > 0)
+    if sft_mode:
+        doc_globs = list(cfg.data.train_glob)
+        train_ds = SFTPackDataset(
+            cfg.data.sft_chat_glob, doc_globs, tokenizer,
+            seq_len=cfg.model.seq_len, chat_len=cfg.data.sft_chat_len,
+            chat_share=cfg.data.sft_chat_share,
+            shuffle_buffer=cfg.data.shuffle_buffer, seed=cfg.train.seed)
+        loader = torch.utils.data.DataLoader(
+            train_ds, batch_size=cfg.train.micro_bs,
+            num_workers=cfg.data.num_workers, pin_memory=(device == "cuda"),
+            drop_last=True, persistent_workers=cfg.data.num_workers > 0,
+            collate_fn=sft_collate)
+    else:
+        sources = mix_sources(cfg.data)
+        if not quiet and len(sources) > 1:
+            print("[trainer] data mix (share of training tokens):")
+            for s in sorted(sources, key=lambda s: -s.weight):
+                print(f"    {s.weight:6.1%}  {s.name}")
+        train_ds = PackedPretrainDataset(cfg.data.train_glob, tokenizer, cfg.model.seq_len,
+                                         cfg.data.text_key, cfg.data.shuffle_buffer,
+                                         seed=cfg.train.seed, sources=sources)
+        loader = torch.utils.data.DataLoader(
+            train_ds, batch_size=cfg.train.micro_bs, num_workers=cfg.data.num_workers,
+            pin_memory=(device == "cuda"), drop_last=True,
+            persistent_workers=cfg.data.num_workers > 0)
 
     # ------- schedule length: steps or tokens -> steps
     per_step_tokens = cfg.train.micro_bs * cfg.train.grad_accum * cfg.model.seq_len
@@ -135,9 +159,25 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
     # What the data mix actually IS this session, recorded in the checkpoint so
     # a resume can't silently swap corpora. The config hash only covers the
     # model, so without this two runs of the same config are indistinguishable.
-    want_mix = {s.name: round(s.weight, 6) for s in sources}
+    if sft_mode:
+        want_mix = {"sft-chat": round(cfg.data.sft_chat_share, 6),
+                    "sft-doc": round(1.0 - cfg.data.sft_chat_share, 6)}
+    else:
+        want_mix = {s.name: round(s.weight, 6) for s in sources}
     ckpt_extra = {"cfg_hash": cfg_hash, "data_mix": want_mix,
-                  "data_train_glob": list(cfg.data.train_glob)}
+                  "data_train_glob": (list(cfg.data.sft_chat_glob) +
+                                      list(cfg.data.train_glob)) if sft_mode
+                  else list(cfg.data.train_glob)}
+    if last is None and cfg.train.init_from:
+        if not os.path.isfile(cfg.train.init_from):
+            print(f"[trainer] --init-from found no file: {cfg.train.init_from}")
+            raise SystemExit(2)
+        pl = torch.load(cfg.train.init_from, map_location="cpu", weights_only=False)
+        target = model.module if hasattr(model, "module") else model
+        target.load_state_dict(pl["model"], strict=True)
+        if not quiet:
+            print(f"[trainer] init: weights from {cfg.train.init_from} "
+                  f"(source step {pl.get('step', '?')}); optimizer starts fresh")
     if last:
         payload = load_ckpt(last, model, opt)
         if payload.get("cfg_hash") != cfg_hash:
@@ -215,13 +255,25 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
             except StopIteration:
                 it = iter(loader)
                 batch = next(it)
-            batch = batch.to(device, non_blocking=True)
+            if sft_mode:
+                b = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                xb, sft_labels = b["ids"], b["labels"]
+            else:
+                xb = batch.to(device, non_blocking=True)
+                sft_labels = None
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
-                logits = model(batch)
-            shift_logits = logits[:, :-1].float()
-            shift_ids = batch[:, 1:]
-            loss = torch.nn.functional.cross_entropy(
-                shift_logits.reshape(-1, shift_logits.size(-1)), shift_ids.reshape(-1))
+                logits = model(xb)
+            if sft_mode:
+                shift_logits = logits[:, :-1].float()
+                shift_labels = sft_labels[:, 1:]
+                loss = torch.nn.functional.cross_entropy(
+                    shift_logits.reshape(-1, shift_logits.size(-1)),
+                    shift_labels.reshape(-1), ignore_index=-100)
+            else:
+                shift_logits = logits[:, :-1].float()
+                shift_ids = xb[:, 1:]
+                loss = torch.nn.functional.cross_entropy(
+                    shift_logits.reshape(-1, shift_logits.size(-1)), shift_ids.reshape(-1))
             (loss / cfg.train.grad_accum).backward()
             accum_loss += loss.detach()
 

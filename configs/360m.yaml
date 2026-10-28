@@ -1,0 +1,42 @@
+name: sub360m
+tokenizer: tokenizer.json
+model:
+  d_model: 864
+  n_layers: 36
+  n_heads: 16
+  n_kv_heads: 4         # GQA g=4
+  seq_len: 4096
+  vocab_size: 32768
+  ffn: dense
+data:
+  train_glob: ["data/raw/**/*.parquet", "data/raw/**/*.jsonl"]
+  heldout_glob: ["data/raw/fineweb-edu/sample/100BT/*.parquet"]
+  # 20k docs is plenty for mixing; 50k arxiv docs alone is ~1.2GB of text.
+  shuffle_buffer: 20000
+  heldout_windows: 128
+  # 12B-token base pool. Natural Reasoning (the other ~1B in the 14B plan)
+  # is NOT here: it runs as a separate loss-masked anneal.
+  # Weights are token shares and need not sum to 1: FineWeb 20%, arXiv 18.3%,
+  # OpenWebMath 16.7%, Algebraic Stack 10%, Procedural 25%, SciCoding 10%.
+  mix:
+    fineweb-edu: 2.4
+    proof-pile-2-arxiv: 2.2
+    proof-pile-2-owm: 2.0
+    proof-pile-2-algstack: 1.2
+    procedural-pile: 3.0
+    nemotron-scientific-coding: 1.2
+train:
+  micro_bs: 4
+  grad_accum: 8          # 4 x 8 x 4096 = 131,072 tok/step
+  steps: 47083           # 6.17B base tokens; +1.03B NR anneal = 7.2B
+  lr: 2.0e-3
+  min_lr_pct: 0.1
+  warmup_pct: 0.02
+  weight_decay: 0.1
+  bf16: true
+  grad_ckpt: true
+  compile: false         # try true on the 5090; can give 1.2-1.4x
+  eval_every: 1000
+  log_every: 50
+  save_every: 1000       # ~4GB per ckpt (weights + Adam); 200 is too often
+  seed: 1234

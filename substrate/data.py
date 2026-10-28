@@ -376,6 +376,124 @@ class PackedPretrainDataset(IterableDataset):
             yield torch.from_numpy(next(its[idx]).astype(np.int64))
 
 
+class SFTPackDataset(IterableDataset):
+    """SFT stream: loss-masked chat rows + unmasked document rows.
+
+    Chat rows come from a jsonl of {messages: [{role, content}, ...]} pairs
+    (see scripts/sft_data.py). Each is rendered as  'User: <post>\nAssistant:
+    <comment>' + <eos>, padded by the collate fn rather than pre-packed, so the
+    turn structure survives. Labels are -100 over the prompt; the answer tokens
+    and the trailing <eos> are the only learning signal. Document rows reuse the
+    pretraining-style packing (docs joined by <eos>, cut into seq_len windows,
+    labels = ids) so plain prose keeps its gradient.
+
+    Yielded elements are dicts {ids, labels} of variable length; sft_collate
+    pads each batch to its max length. Infinite (re-epochs both sides).
+    """
+
+    def __init__(self, chat_globs: List[str], doc_globs: List[str], tokenizer,
+                 seq_len: int = 1024, chat_len: int = 512, chat_share: float = 0.7,
+                 shuffle_buffer: int = 50000, seed: int = 0):
+        super().__init__()
+        self.chat_globs = list(chat_globs)
+        self.doc_globs = list(doc_globs)
+        self.tokenizer = tokenizer
+        self.seq_len = seq_len
+        self.chat_len = chat_len
+        self.chat_share = max(0.0, min(1.0, float(chat_share)))
+        self.shuffle_buffer = shuffle_buffer
+        self.seed = seed
+
+    def _shard(self, files: List[str]) -> List[str]:
+        info = get_worker_info()
+        if info is not None and info.num_workers > 1 and len(files) >= info.num_workers:
+            return files[info.id::info.num_workers]
+        return files
+
+    def _chat_iter(self):
+        rng = random.Random(self.seed + 11)
+        buf: list = []
+        target = max(1, self.shuffle_buffer)
+        prompt_marker = "Assistant:"
+        eos = self.tokenizer.eos_id
+        while True:
+            files = self._shard(list(_iter_files(self.chat_globs)))
+            if not files:
+                raise FileNotFoundError(
+                    f"no SFT chat files matched {self.chat_globs}. "
+                    f"Build them first: scripts/sft_data.py")
+            rng.shuffle(files)
+            for path in files:
+                for row in _read_any(path):
+                    msgs = row.get("messages") or []
+                    if len(msgs) < 2:
+                        continue
+                    u = (msgs[0].get("content") or "").strip()
+                    a = (msgs[-1].get("content") or "").strip()
+                    if not u or not a:
+                        continue
+                    ids = self.tokenizer.encode(f"User: {u}\nAssistant: {a}")
+                    n_prompt = len(self.tokenizer.encode(f"User: {u}\nAssistant:"))
+                    if len(ids) + 1 > self.chat_len:
+                        continue
+                    labels = [-100] * n_prompt + list(ids[n_prompt:]) + [eos]
+                    item = {"ids": list(ids) + [eos], "labels": labels}
+                    buf.append(item)
+                    if len(buf) >= target:
+                        i = rng.randrange(len(buf))
+                        buf[i], buf[-1] = buf[-1], buf[i]
+                        yield buf.pop()
+            yield from buf
+            buf = []
+
+    def _doc_iter(self):
+        eos = self.tokenizer.eos_id
+        leftover = np.empty(0, dtype=np.int64)
+        rng = random.Random(self.seed + 5)
+        while True:
+            files = self._shard(list(_iter_files(self.doc_globs)))
+            if not files:
+                raise FileNotFoundError(
+                    f"no SFT document files matched {self.doc_globs}")
+            rng.shuffle(files)
+            for path in files:
+                for row in _read_any(path):
+                    t = row.get("text")
+                    if not t:
+                        continue
+                    ids = self.tokenizer.encode(t)
+                    if len(ids) == 0:
+                        continue
+                    leftover = np.concatenate([leftover, ids, [eos]])
+                    while len(leftover) >= self.seq_len:
+                        w = leftover[: self.seq_len]
+                        yield {"ids": w, "labels": w.copy()}
+                        leftover = leftover[self.seq_len:]
+            leftover = np.empty(0, dtype=np.int64)
+
+    def __iter__(self):
+        chat_it = iter(self._chat_iter())
+        doc_it = iter(self._doc_iter())
+        for idx in _round_robin([self.chat_share, 1.0 - self.chat_share]):
+            item = next(chat_it) if idx == 0 else next(doc_it)
+            yield {"ids": np.asarray(item["ids"], dtype=np.int64),
+                   "labels": np.asarray(item["labels"], dtype=np.int64)}
+
+
+def sft_collate(batch):
+    """Pad a batch of SFT rows to the longest row; pads carry -100 labels."""
+    width = max(len(b["ids"]) for b in batch)
+    eos = 0
+    ids = np.full((len(batch), width), eos, dtype=np.int64)
+    labels = np.full((len(batch), width), -100, dtype=np.int64)
+    for i, b in enumerate(batch):
+        n = len(b["ids"])
+        ids[i, :n] = b["ids"]
+        labels[i, :n] = b["labels"]
+    return {"ids": torch.from_numpy(ids),
+            "labels": torch.from_numpy(labels)}
+
+
 def build_heldout(globs: List[str], tokenizer, seq_len: int, text_key: str,
                   max_windows: int = 256) -> torch.Tensor:
     """Fixed, in-memory eval set (same windows every eval -> comparable numbers)."""

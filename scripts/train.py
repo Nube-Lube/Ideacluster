@@ -63,6 +63,10 @@ def main():
                     help="resume a checkpoint that predates mix recording, "
                          "adopting the current mix (recorded from here on). "
                          "Only if you know the run used this corpus.")
+    ap.add_argument("--init-from", default=None,
+                    help="start a fresh run from an existing checkpoint's "
+                         "model weights (SFT: init from the pretrained run). "
+                         "Ignored if the run dir already has checkpoints.")
     args = ap.parse_args()
 
     if args.list_runs:
@@ -74,6 +78,8 @@ def main():
 
     cfg = load_config(args.config)
     cfg.assume_mix = args.assume_mix
+    if args.init_from:
+        cfg.train.init_from = args.init_from
     if args.name:
         cfg.name = args.name
     if args.steps:
