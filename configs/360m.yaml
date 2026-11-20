@@ -8,6 +8,7 @@ model:
   seq_len: 4096
   vocab_size: 32768
   ffn: dense
+  nope_every: 4          # 3 RoPE layers : 1 noPE layer (SmolLM3 pattern)
 data:
   train_glob: ["data/raw/**/*.parquet", "data/raw/**/*.jsonl"]
   heldout_glob: ["data/raw/fineweb-edu/sample/100BT/*.parquet"]
@@ -28,9 +29,10 @@ data:
 train:
   micro_bs: 4
   grad_accum: 8          # 4 x 8 x 4096 = 131,072 tok/step
-  steps: 47083           # 6.17B base tokens; +1.03B NR anneal = 7.2B
-  lr: 2.0e-3
-  min_lr_pct: 0.1
+  steps: 44000           # 5.77B base tokens (44,000 x 131,072)
+  lr: 8.0e-4
+  lr_schedule: constant  # linear warmup, then flat; decay happens in the anneal
+  min_lr_pct: 0.1        # only used when lr_schedule: cosine
   warmup_pct: 0.02
   weight_decay: 0.1
   bf16: true

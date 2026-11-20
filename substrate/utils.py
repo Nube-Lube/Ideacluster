@@ -9,6 +9,21 @@ import numpy as np
 import torch
 
 
+def unwrap(model):
+    """The plain SubstrateLM under DDP (.module) and torch.compile (._orig_mod).
+
+    Checkpoints must hold unprefixed keys, or a compiled run's weights cannot
+    be loaded by an uncompiled one (--init-from, eval.py, chat.py).
+    """
+    while True:
+        if hasattr(model, "_orig_mod"):
+            model = model._orig_mod
+        elif isinstance(getattr(model, "module", None), torch.nn.Module):
+            model = model.module
+        else:
+            return model
+
+
 def set_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
@@ -18,10 +33,17 @@ def set_seed(seed: int):
 
 
 def lr_at(step: int, total_steps: int, cfg) -> float:
-    """Linear warmup -> cosine to min_lr_pct*lr."""
+    """Linear warmup, then cosine decay or a constant plateau.
+
+    train.lr_schedule:
+      "cosine"   - decay to min_lr_pct * lr by the final step (default)
+      "constant" - hold lr flat for every step after warmup
+    """
     warmup = max(1, int(cfg.warmup_pct * total_steps))
     if step < warmup:
         return cfg.lr * (step + 1) / warmup
+    if getattr(cfg, "lr_schedule", "cosine") == "constant":
+        return cfg.lr
     t = (step - warmup) / max(1, total_steps - warmup)
     import math
     cos = 0.5 * (1 + math.cos(math.pi * t))
@@ -49,7 +71,7 @@ def save_ckpt(out_dir: str, name: str, step: int, model, optimizer, cfg, extra=N
     path = os.path.join(out_dir, f"{name}_step{step:08d}.pt")
     payload = {
         "step": step,
-        "model": (model.module if hasattr(model, "module") else model).state_dict(),
+        "model": unwrap(model).state_dict(),
         "opt": optimizer.state_dict(),
         "rng": torch.get_rng_state(),
         "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
@@ -144,8 +166,7 @@ def find_run_ckpt(out_dir: str, base: str, run=None):
 
 def load_ckpt(path: str, model, optimizer=None):
     payload = torch.load(path, map_location="cpu", weights_only=False)
-    target = model.module if hasattr(model, "module") else model
-    target.load_state_dict(payload["model"])
+    unwrap(model).load_state_dict(payload["model"])
     if optimizer is not None and payload.get("opt"):
         try:
             optimizer.load_state_dict(payload["opt"])

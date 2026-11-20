@@ -15,7 +15,7 @@ from .data import (PackedPretrainDataset, SFTPackDataset, build_heldout,
                    mix_sources, require_train_data, sft_collate, _iter_files)
 from .graceful import InterruptGuard
 from .model import build_model, count_params
-from .utils import lr_at, param_groups, set_seed, save_ckpt, latest_ckpt, load_ckpt
+from .utils import lr_at, param_groups, set_seed, save_ckpt, latest_ckpt, load_ckpt, unwrap
 
 
 def build_optimizer(model, cfg):
@@ -54,6 +54,23 @@ def eval_heldout(model, heldout, device, amp):
     n = heldout.shape[0]
     loss = sum(losses) / n
     return loss, float(np.exp(loss))
+
+
+def lm_loss(model, ids, labels, amp: bool):
+    """Forward + next-token CE as ONE function, so torch.compile can fuse the
+    loss into the graph. Compiling only the model leaves the CE eager, which
+    materializes a full fp32 copy of the [B, L, vocab] logits (~2 GB at
+    8 x 2048 x 32k) plus its gradient.
+
+    labels: the ids themselves for pretraining, or SFT labels with -100 on
+    masked (prompt/pad) positions. Shifted here: position t predicts t+1.
+    """
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+        logits = model(ids)
+    logits = logits[:, :-1].float()
+    return torch.nn.functional.cross_entropy(
+        logits.reshape(-1, logits.size(-1)), labels[:, 1:].reshape(-1),
+        ignore_index=-100)
 
 
 def _fmt_mix(mix) -> str:
@@ -101,9 +118,13 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
 
     model = build_model(cfg.model).to(device)
     model.grad_ckpt = cfg.train.grad_ckpt and device == "cuda"
+    # Compile the forward+loss function rather than the model: the loss is
+    # fused into the graph, and `model` stays a plain module (clean
+    # checkpoint keys, eager heldout eval).
+    loss_fn = lm_loss
     if cfg.train.compile and hasattr(torch, "compile") and device == "cuda":
         try:
-            model = torch.compile(model)
+            loss_fn = torch.compile(lm_loss)
         except Exception as e:
             print(f"[trainer] compile skipped: {e}")
     if not quiet:
@@ -173,8 +194,7 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
             print(f"[trainer] --init-from found no file: {cfg.train.init_from}")
             raise SystemExit(2)
         pl = torch.load(cfg.train.init_from, map_location="cpu", weights_only=False)
-        target = model.module if hasattr(model, "module") else model
-        target.load_state_dict(pl["model"], strict=True)
+        unwrap(model).load_state_dict(pl["model"], strict=True)
         if not quiet:
             print(f"[trainer] init: weights from {cfg.train.init_from} "
                   f"(source step {pl.get('step', '?')}); optimizer starts fresh")
@@ -257,23 +277,11 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
                 batch = next(it)
             if sft_mode:
                 b = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-                xb, sft_labels = b["ids"], b["labels"]
+                xb, labels = b["ids"], b["labels"]
             else:
                 xb = batch.to(device, non_blocking=True)
-                sft_labels = None
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
-                logits = model(xb)
-            if sft_mode:
-                shift_logits = logits[:, :-1].float()
-                shift_labels = sft_labels[:, 1:]
-                loss = torch.nn.functional.cross_entropy(
-                    shift_logits.reshape(-1, shift_logits.size(-1)),
-                    shift_labels.reshape(-1), ignore_index=-100)
-            else:
-                shift_logits = logits[:, :-1].float()
-                shift_ids = xb[:, 1:]
-                loss = torch.nn.functional.cross_entropy(
-                    shift_logits.reshape(-1, shift_logits.size(-1)), shift_ids.reshape(-1))
+                labels = xb  # pretraining ids are never -100
+            loss = loss_fn(model, xb, labels, amp)
             (loss / cfg.train.grad_accum).backward()
             accum_loss += loss.detach()
 

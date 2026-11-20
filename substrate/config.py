@@ -29,6 +29,10 @@ class ModelConfig:
     ffn: str = "dense"
     ffn_kwargs: Dict[str, Any] = field(default_factory=dict)
 
+    # positional encoding: 0 = RoPE in every layer; 4 = noPE every 4th layer
+    # (3 RoPE : 1 noPE, the SmolLM3 pattern).
+    nope_every: int = 0
+
 
 @dataclass
 class DataConfig:
@@ -64,6 +68,7 @@ class TrainConfig:
 
     # optimization
     lr: float = 2.5e-3
+    lr_schedule: str = "cosine"    # "cosine" | "constant" (flat after warmup)
     min_lr_pct: float = 0.10        # cosine floor as fraction of lr
     warmup_pct: float = 0.02
     weight_decay: float = 0.1
@@ -154,10 +159,13 @@ def _validate(cfg: SubstrateConfig) -> None:
     assert m.d_model % m.n_heads == 0, "d_model must divide n_heads"
     assert m.n_heads % m.n_kv_heads == 0, "n_heads must divide into n_kv_heads groups (GQA)"
     assert m.seq_len >= 64
+    assert m.nope_every >= 0, "model.nope_every must be >= 0"
     assert t.steps is None or t.tokens is None or t.steps is not None, "set steps or tokens, not both goals"
     if t.steps is None and t.tokens is None:
         raise ValueError("set train.steps or train.tokens")
     assert 0.0 <= t.min_lr_pct <= 1.0 and 0.0 <= t.warmup_pct < 0.5
+    assert t.lr_schedule in ("cosine", "constant"), (
+        f"train.lr_schedule must be 'cosine' or 'constant', got {t.lr_schedule!r}")
     # Mix weights are normalized at load time, so only the sign matters here;
     # that the names actually exist is checked by require_train_data (the
     # preflight) so config.py stays free of the sources-file dependency.
@@ -168,8 +176,13 @@ def _validate(cfg: SubstrateConfig) -> None:
 
 def config_stable_hash(cfg: SubstrateConfig) -> str:
     """Hash of the model-affecting parts (data/train cadence excluded)."""
+    model = dataclasses.asdict(cfg.model)
+    # nope_every was added after the original hash.  Omit it at its default so
+    # checkpoints written before the field existed still resume.
+    if not model.get("nope_every"):
+        model.pop("nope_every", None)
     payload = {
-        "model": dataclasses.asdict(cfg.model),
+        "model": model,
         "seq_len": cfg.model.seq_len,
         "version": 1,
     }

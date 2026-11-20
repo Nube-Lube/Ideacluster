@@ -1,0 +1,52 @@
+name: sub700m-anneal
+tokenizer: tokenizer-mix32k.json   # must match the base run's tokenizer
+# Decay phase of the 700m run. Start it from the base run's final checkpoint:
+#   python scripts\train.py --config configs\700m-anneal.yaml ^
+#       --init-from ckpts\sub700m-1\sub700m-1_step00090000.pt
+# (sub700m-1 = the run restarted on tokenizer-mix32k.json; sub700m-0 used the
+#  old tokenizer and is not compatible.)
+# --init-from loads weights only (strict shapes, fresh optimizer), so the model
+# block below must match configs/700m.yaml exactly except seq_len.
+model:
+  d_model: 1536
+  n_layers: 32
+  n_heads: 24            # head_dim 64
+  n_kv_heads: 8          # GQA g=3
+  seq_len: 4096          # base trained at 2048; NR rows run up to 4096
+  vocab_size: 32768
+  ffn: dense
+  ffn_kwargs: { hidden: 3072 }
+  nope_every: 4          # 24 RoPE : 8 noPE, same layers as the base
+data:
+  # Docs are unused at sft_chat_share 1.0; this glob only satisfies the
+  # preflight check.
+  train_glob: ["data/raw/fineweb-edu/sample/100BT/*.parquet"]
+  heldout_glob: ["data/heldout/fineweb-edu/*.parquet"]
+  shuffle_buffer: 20000
+  heldout_windows: 128
+  # Natural Reasoning as masked chat: loss only on the assistant answer.
+  sft_chat_glob: ["data/sft/natural_reasoning.jsonl"]
+  sft_chat_share: 1.0
+  sft_chat_len: 4096     # keeps every NR row (only ~0.1% exceed 4096 tokens)
+train:
+  micro_bs: 4
+  grad_accum: 8          # 32 rows/step; padded batches average ~1,319 tok
+  # SFTPackDataset pads each batch to its longest row, so this is NOT
+  # micro_bs*grad_accum*4096. 34,400 steps x 32 rows ~= one full pass over
+  # the 1.11M NR rows: ~1.44B padded positions, ~1.03B real text tokens.
+  steps: 34400
+  lr: 1.0e-3             # = the base run's plateau; decays from here
+  lr_schedule: cosine    # this is the decay phase after the base plateau
+  min_lr_pct: 0.0        # taper all the way to 0 by the final step
+  # --init-from loads weights only, so Adam's moment estimates start empty;
+  # a short 172-step ramp back up to 1e-3 rebuilds them before the decay.
+  warmup_pct: 0.005
+  weight_decay: 0.1
+  bf16: true
+  grad_ckpt: true
+  compile: false
+  eval_every: 1000
+  log_every: 50
+  save_every: 1000
+  keep_last_k: 3
+  seed: 1234

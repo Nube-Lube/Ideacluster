@@ -95,6 +95,7 @@ mlruns/
 !.env.example
 *.pem
 *.key
+opencode.json
 
 # --- Notebooks -------------------------------------------------------------
 .ipynb_checkpoints/

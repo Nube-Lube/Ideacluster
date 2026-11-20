@@ -47,18 +47,22 @@ SAMPLE_DOCS = 2000      # enough for a stable mean, cheap on 13 GB of parquet
 
 
 # ------------------------------------------------------------------ survey
-def survey_source(src: Source):
-    """(files, n_docs, est_tokens) for one source.
+def survey_source(src: Source, tok=None):
+    """(files, n_docs, est_tokens, chars_per_token) for one source.
 
     Doc counts are exact (parquet footer metadata, or every jsonl line). The
     MEAN DOC LENGTH is sampled - over 13 GB of parquet, reading it all just to
-    divide would cost more than the answer is worth.
+    divide would cost more than the answer is worth. With `tok` (a substrate
+    Tok), chars/token is MEASURED on the sampled docs; without it the
+    CHARS_PER_TOKEN constant is assumed - and tokenizers differ a lot by
+    source (code is ~2x worse than prose on a prose-trained BPE).
     """
     files = _iter_files(src.globs)
     if not files:
-        return 0, 0, 0
+        return 0, 0, 0, CHARS_PER_TOKEN
     docs = 0
     chars, n_sampled = 0, 0
+    sampled = []
 
     def take(text, sample=True):
         """jsonl is scanned line by line anyway, so its mean is exact; parquet
@@ -71,6 +75,8 @@ def survey_source(src: Source):
             return
         chars += len(text)
         n_sampled += 1
+        if tok is not None and len(sampled) < SAMPLE_DOCS:
+            sampled.append(text)
 
     for path in files:
         if path.endswith(".parquet"):
@@ -100,9 +106,14 @@ def survey_source(src: Source):
                         take(t, sample=False)
 
     if not docs or not n_sampled:
-        return len(files), docs, 0
+        return len(files), docs, 0, CHARS_PER_TOKEN
     avg = chars / n_sampled
-    return len(files), docs, int(docs * avg / CHARS_PER_TOKEN)
+    cpt = CHARS_PER_TOKEN
+    if sampled:
+        n_tok = sum(len(e.ids) for e in tok.tok.encode_batch(sampled, add_special_tokens=False))
+        if n_tok:
+            cpt = sum(len(t) for t in sampled) / n_tok
+    return len(files), docs, int(docs * avg / cpt), cpt
 
 
 def budget_tokens(cfg_path: str, override=None):
@@ -204,7 +215,7 @@ def main() -> int:
             raise SystemExit(f"no sources registry at {args.sources_file}")
         print(f"[sources] {args.sources_file}\n")
         for name, s in reg.items():
-            nfiles, docs, toks = survey_source(s)
+            nfiles, docs, toks, _ = survey_source(s)
             head = s.description.splitlines()[0] if s.description else ""
             print(f"  {name}")
             print(f"      {nfiles} file(s), ~{docs:,} docs, ~{toks/1e6:.1f}M tokens")
@@ -244,6 +255,20 @@ def main() -> int:
 
     budget, budget_src = budget_tokens(args.config, args.budget_tokens)
 
+    # Count tokens with the run's own tokenizer when a config names one.
+    tok = None
+    if args.config:
+        from substrate.config import load_config
+        from substrate.tokenizer import Tok
+        tok_path = load_config(args.config).tokenizer
+        try:
+            tok = Tok(tok_path)
+            print(f"[tokens] measured with {tok_path} on {SAMPLE_DOCS} sampled docs per source")
+        except FileNotFoundError:
+            print(f"[tokens] {tok_path} not found - assuming {CHARS_PER_TOKEN} chars/token")
+    else:
+        print(f"[tokens] no --config: assuming {CHARS_PER_TOKEN} chars/token")
+
     print(f"[mix] {'  '.join(f'{s.name}={s.weight:.4g}' for s in sources)}")
     for s in sources:
         if s.description:
@@ -254,14 +279,14 @@ def main() -> int:
         print("[budget] unknown - pass --budget-tokens or --config to get epochs")
 
     # ---- survey + epoch math
-    print(f"\n  {'source':<16}{'weight':>8}{'files':>7}{'docs':>12}{'have':>11}"
+    print(f"\n  {'source':<28}{'weight':>8}{'files':>7}{'docs':>12}{'c/tok':>7}{'have':>11}"
           f"{'need':>11}{'epochs':>9}")
     over = []
     for s in sorted(sources, key=lambda s: -s.weight):
-        nfiles, docs, have = survey_source(s)
+        nfiles, docs, have, cpt = survey_source(s, tok)
         need = int(budget * s.weight) if budget else 0
         ep = (need / have) if (budget and have) else 0.0
-        print(f"  {s.name:<16}{s.weight:>8.1%}{nfiles:>7}{docs:>12,}"
+        print(f"  {s.name:<28}{s.weight:>8.1%}{nfiles:>7}{docs:>12,}{cpt:>7.2f}"
               f"{have/1e6:>10.1f}M{(need/1e6 if need else 0):>10.1f}M"
               f"{ep:>8.2f}x")
         if budget and have and ep > args.max_epochs:

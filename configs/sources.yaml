@@ -14,7 +14,10 @@
 
 sources:
   fineweb-edu:
-    description: FineWeb-Edu 100BT sample - 3 parquet files, ~2.83B tokens on disk
+    description: >-
+      FineWeb-Edu 100BT sample - 2 parquet files, ~1.7B tokens with
+      tokenizer-mix32k (a third file was moved to data/heldout/fineweb-edu/
+      as the held-out set)
     globs: ["data/raw/fineweb-edu/sample/100BT/*.parquet"]
 
   reddit-curated:

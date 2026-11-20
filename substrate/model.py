@@ -1,4 +1,4 @@
-"""SubstrateLM: GQA + RoPE + RMSNorm + SwiGLU, pre-norm, packed-sequence training.
+"""SubstrateLM: GQA + RoPE/noPE + RMSNorm + SwiGLU, pre-norm, packed-sequence training.
 
 Packing convention (GPT-2 style): documents are concatenated with EOS into
 fixed windows; attention may cross document boundaries. Simple, fast, works
@@ -54,13 +54,15 @@ def apply_rope(q, k, cos, sin):
 class Attention(nn.Module):
     """GQA attention with optional append-style KV cache."""
 
-    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int, rope_theta: float):
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int,
+                 rope_theta: float, use_rope: bool = True):
         super().__init__()
         assert n_heads % n_kv_heads == 0
         self.n_heads, self.n_kv_heads = n_heads, n_kv_heads
         self.head_dim = d_model // n_heads
         self.n_rep = n_heads // n_kv_heads
         self.rope_theta = rope_theta
+        self.use_rope = use_rope
         self.wq = nn.Linear(d_model, n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
         self.wv = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
@@ -76,10 +78,12 @@ class Attention(nn.Module):
         k = self._split(self.wk(x), self.n_kv_heads)
         v = self._split(self.wv(x), self.n_kv_heads)
 
-        cos, sin = rope_cos_sin(pos_offset + x.shape[1], self.head_dim,
-                                self.rope_theta, x.device, q.dtype)
-        cos, sin = cos[pos_offset:pos_offset + x.shape[1]], sin[pos_offset:pos_offset + x.shape[1]]
-        q, k = apply_rope(q, k, cos, sin)
+        if self.use_rope:
+            cos, sin = rope_cos_sin(pos_offset + x.shape[1], self.head_dim,
+                                    self.rope_theta, x.device, q.dtype)
+            cos = cos[pos_offset:pos_offset + x.shape[1]]
+            sin = sin[pos_offset:pos_offset + x.shape[1]]
+            q, k = apply_rope(q, k, cos, sin)
 
         if kv_cache is not None:
             if len(kv_cache) == 2:  # [k_hist, v_hist]
@@ -101,10 +105,14 @@ class Block(nn.Module):
     """x + attn(norm x); then x + ffn(norm x, stream=x) — the second half is the
     pluggable part (dense now, idea cluster later)."""
 
-    def __init__(self, m: ModelConfig):
+    def __init__(self, m: ModelConfig, layer_idx: int = 0):
         super().__init__()
+        # Hybrid positional encoding: with nope_every=4, layers 3, 7, 11, ...
+        # (0-indexed) skip RoPE -> 3 RoPE layers for every 1 noPE layer.
+        self.use_rope = not (m.nope_every and (layer_idx + 1) % m.nope_every == 0)
         self.attn_norm = RMSNorm(m.d_model)
-        self.attn = Attention(m.d_model, m.n_heads, m.n_kv_heads, m.rope_theta)
+        self.attn = Attention(m.d_model, m.n_heads, m.n_kv_heads, m.rope_theta,
+                              use_rope=self.use_rope)
         self.ffn_norm = RMSNorm(m.d_model)
         self.ffn = build_ffn(m.ffn, m.d_model, m.seq_len, m.ffn_kwargs)
 
@@ -121,7 +129,7 @@ class SubstrateLM(nn.Module):
         super().__init__()
         self.m = m
         self.tok_emb = nn.Embedding(m.vocab_size, m.d_model)
-        self.blocks = nn.ModuleList([Block(m) for _ in range(m.n_layers)])
+        self.blocks = nn.ModuleList([Block(m, i) for i in range(m.n_layers)])
         self.final_norm = RMSNorm(m.d_model)
         self.lm_head = nn.Linear(m.d_model, m.vocab_size, bias=False)
         if m.tie_embeddings:

@@ -1,0 +1,61 @@
+name: sub700m
+# 32k byte-level BPE trained on THIS mix (400M chars, mix-weighted) with every
+# digit split; ~15% fewer tokens than the FineWeb-only tokenizer.json, ~70%
+# fewer on code. Rebuild: python scripts\train_bpe.py --config configs\700m.yaml
+#   --split-digits --chars 400e6 --skip-docs 10240 --out tokenizer-mix32k.json
+# Runs started on tokenizer.json (sub700m-0) are NOT resumable with this file.
+tokenizer: tokenizer-mix32k.json
+model:
+  d_model: 1536          # ~705M total (verified, meta-device count)
+  n_layers: 32
+  n_heads: 24            # head_dim = 1536 / 24 = 64
+  n_kv_heads: 8          # GQA g=3
+  seq_len: 2048          # the anneal extends to 4096 (positions are not learned)
+  vocab_size: 32768
+  ffn: dense
+  ffn_kwargs: { hidden: 3072 }   # 2.0x; the default 4096 would make this ~856M
+  nope_every: 4          # layers 3,7,...,31 skip RoPE -> 24 RoPE : 8 noPE
+data:
+  train_glob: ["data/raw/**/*.parquet", "data/raw/**/*.jsonl"]
+  # One FineWeb file lives OUTSIDE data/raw, so this is a true held-out loss.
+  heldout_glob: ["data/heldout/fineweb-edu/*.parquet"]
+  shuffle_buffer: 20000  # per source (and per worker); 50k arXiv docs ~1.2GB
+  heldout_windows: 128
+  # 11.80B-token base pool (90,000 x 131,072). Token shares, normalized at
+  # load: Procedural 25%, FineWeb 20%, arXiv 18.3%, OWM 16.7%, AlgStack 10%,
+  # SciCoding 10%. Epochs at this budget, measured with tokenizer-mix32k:
+  # FineWeb 1.36x (2 of 3 files - the third is the heldout), arXiv 0.94x,
+  # AlgStack 0.92x, SciCoding 0.92x, OWM 0.81x, Procedural 0.50x.
+  # Natural Reasoning (~1.03B text tokens) is NOT here: it is the masked
+  # anneal in configs/700m-anneal.yaml.  Check with:
+  #   python scripts\mix_data.py --config configs\700m.yaml
+  mix:
+    fineweb-edu: 2.4
+    proof-pile-2-arxiv: 2.2
+    proof-pile-2-owm: 2.0
+    proof-pile-2-algstack: 1.2
+    procedural-pile: 3.0
+    nemotron-scientific-coding: 1.2
+train:
+  # Measured on the 5090 (compiled, fused loss), tok/s | peak reserved VRAM:
+  #   bs 8 + grad_ckpt  21.9k | 17.6 GB     bs 4, no ckpt  25.9k | 27.8 GB  <- this
+  #   bs 2, no ckpt     23.3k | 21.1 GB     bs 8, no ckpt  41 GB -> spills to
+  #   system RAM on Windows (no OOM error, ~300 tok/s). Keep other GPU apps closed.
+  micro_bs: 4
+  grad_accum: 16         # 4 x 16 x 2048 = 131,072 tok/step
+  steps: 90000           # 11.80B tokens, ~16.7 tok/param
+  lr: 1.0e-3
+  lr_schedule: constant  # linear warmup, then flat; decay happens in the anneal
+  min_lr_pct: 0.1        # only used when lr_schedule: cosine
+  warmup_pct: 0.02       # 1,800-step ramp
+  weight_decay: 0.1
+  bf16: true
+  grad_ckpt: false       # ~18% faster; fits at micro_bs 4 thanks to the fused loss
+  opt8bit: false         # fp32 Adam states fit on 32GB at this size
+  compile: true          # needs triton-windows in the venv; ~25s+ to compile
+                         # on the first step, then fixed shapes = no recompiles
+  eval_every: 1000
+  log_every: 50
+  save_every: 500        # ~1.5h of steps; ~8.5GB per ckpt (weights + Adam)
+  keep_last_k: 3         # ~25GB on disk; copy a milestone out every ~10k steps
+  seed: 1234
