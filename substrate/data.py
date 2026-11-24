@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import glob
 import json
+import zlib
 import os
 import random
 import sys
@@ -112,20 +113,83 @@ def _read_jsonl(path: str):
                 continue
 
 
-def _read_parquet(path: str):
+def _read_parquet(path: str, skip: int = 0):
+    """One {"text": ...} per row (None texts included, so row counts match the
+    footer metadata). `skip` jumps past the first rows; whole row groups are
+    skipped from metadata without being read."""
     import pyarrow.parquet as pq  # optional dependency
     pf = pq.ParquetFile(path)
-    for batch in pf.iter_batches(batch_size=2048):
-        cols = batch.to_pydict()
-        if "text" in cols:
-            for t in cols["text"]:
+    if "text" not in pf.schema_arrow.names:
+        return
+    for rg in range(pf.num_row_groups):
+        n = pf.metadata.row_group(rg).num_rows
+        if skip >= n:
+            skip -= n
+            continue
+        for batch in pf.iter_batches(batch_size=2048, row_groups=[rg], columns=["text"]):
+            texts = batch.column("text").to_pylist()
+            if skip:
+                drop = min(skip, len(texts))
+                texts = texts[drop:]
+                skip -= drop
+            for t in texts:
                 yield {"text": t}
+
+
+def _parquet_rows(path: str) -> int:
+    """Rows _read_parquet would yield, from the footer alone."""
+    import pyarrow.parquet as pq
+    pf = pq.ParquetFile(path)
+    return pf.metadata.num_rows if "text" in pf.schema_arrow.names else 0
 
 
 def _read_any(path: str):
     if path.endswith(".parquet"):
         return _read_parquet(path)
     return _read_jsonl(path)
+
+
+class _RowCursor:
+    """Rows of a file set in a seeded, per-epoch shuffled file order, with a
+    resumable read position.
+
+    `pos` counts every row handed out since the very start (all epochs), so it
+    can be stored in a checkpoint. A cursor built with start=N reproduces the
+    same file order and skips straight past the first N rows - whole parquet
+    files and row groups from footer metadata, without reading them - so a
+    resumed run continues where it stopped instead of replaying the data from
+    the top. Yields None at each epoch boundary.
+    """
+
+    def __init__(self, files_fn, seed: int, start: int = 0):
+        self.files_fn = files_fn
+        self.seed = seed
+        self.start = int(start)
+        self.pos = int(start)
+
+    def __iter__(self):
+        rng = random.Random(self.seed)
+        skip = self.start
+        while True:
+            files = list(self.files_fn())
+            rng.shuffle(files)
+            for path in files:
+                if path.endswith(".parquet"):
+                    if skip:
+                        n = _parquet_rows(path)
+                        if skip >= n:
+                            skip -= n
+                            continue
+                    rows, skip = _read_parquet(path, skip=skip), 0
+                else:
+                    rows = _read_jsonl(path)   # no footer: skip by reading
+                for row in rows:
+                    if skip:
+                        skip -= 1
+                        continue
+                    self.pos += 1
+                    yield row
+            yield None
 
 
 # ---------------------------------------------------------------- file survey
@@ -229,7 +293,7 @@ class _SourceStream:
     """
 
     def __init__(self, source: Source, tokenizer, seq_len: int, text_key: str,
-                 shuffle_buffer: int = 50000, seed: int = 0):
+                 shuffle_buffer: int = 50000, seed: int = 0, start_rows: int = 0):
         self.source = source
         self.tokenizer = tokenizer
         self.seq_len = seq_len
@@ -237,6 +301,24 @@ class _SourceStream:
         self.shuffle_buffer = shuffle_buffer
         self.seed = seed
         self._files = None
+        # Read position. Rows still in the shuffle buffer when a checkpoint is
+        # taken count as read, so a resume skips them (<= shuffle_buffer docs
+        # per source never seen) rather than replaying anything.
+        self.cursor = _RowCursor(self._files_or_raise, seed, start_rows)
+
+    @property
+    def rows_read(self) -> int:
+        return self.cursor.pos
+
+    def _files_or_raise(self) -> List[str]:
+        files = self.files()
+        if not files:
+            raise FileNotFoundError(
+                f"no data files matched {self.source.globs} "
+                f"(source {self.source.name!r}). Run scripts/download_data.py "
+                f"and scripts/train_bpe.py first (see README)."
+            )
+        return files
 
     def files(self) -> List[str]:
         if self._files is None:
@@ -260,22 +342,13 @@ class _SourceStream:
         return self._files
 
     def _docs(self):
-        rng = random.Random(self.seed)
-        while True:  # re-epoch forever
-            files = list(self.files())
-            if not files:
-                raise FileNotFoundError(
-                    f"no data files matched {self.source.globs} "
-                    f"(source {self.source.name!r}). Run scripts/download_data.py "
-                    f"and scripts/train_bpe.py first (see README)."
-                )
-            rng.shuffle(files)
-            for path in files:
-                for row in _read_any(path):
-                    t = row.get(self.text_key)
-                    if t:
-                        yield t
-            yield None  # epoch boundary marker (consumed by _shuffled)
+        for row in self.cursor:  # re-epochs forever; None = epoch boundary
+            if row is None:
+                yield None       # (consumed by _shuffled)
+                continue
+            t = row.get(self.text_key)
+            if t:
+                yield t
 
     def _shuffled(self):
         buf: list = []
@@ -356,6 +429,29 @@ class PackedPretrainDataset(IterableDataset):
         self.text_key = text_key
         self.shuffle_buffer = shuffle_buffer
         self.seed = seed
+        # {source name: rows read} from a checkpoint; set before iterating.
+        # Only honoured in the main process (num_workers=0) - worker processes
+        # hold their own streams, whose positions the trainer cannot record.
+        self.resume_state = None
+        # {source name: seed salt}. None = salt by position in the mix (how
+        # every run before mix changes started). A resume that changes the mix
+        # pins each kept source to the salt it was using, so adding or
+        # reordering sources can't change their shuffle order (which would
+        # make the recorded read positions point at different rows).
+        self.salts = None
+        self._streams: List[_SourceStream] = []
+
+    def _salt(self, idx: int, source: Source) -> int:
+        if self.salts is None:
+            return idx
+        if source.name in self.salts:
+            return int(self.salts[source.name])
+        # a source new to this run: stable per name, clear of the small
+        # positional salts older sources hold
+        return 1000 + zlib.crc32(source.name.encode("utf-8")) % 1_000_000
+
+    def data_salts(self):
+        return {s.name: self._salt(i, s) for i, s in enumerate(self.sources)}
 
     def _stream(self, source: Source, salt: int) -> _SourceStream:
         info = get_worker_info()
@@ -363,11 +459,22 @@ class PackedPretrainDataset(IterableDataset):
         # per (worker, source) seed, so two workers never replay one stream
         # and the same source in two runs is not correlated with another
         seed = (self.seed * 1_000_003 + wid * 9_176 + salt * 7919) % (2 ** 31 - 1)
+        start = 0
+        if info is None and self.resume_state:
+            start = int(self.resume_state.get(source.name, 0))
         return _SourceStream(source, self.tokenizer, self.seq_len, self.text_key,
-                             self.shuffle_buffer, seed)
+                             self.shuffle_buffer, seed, start_rows=start)
+
+    def data_state(self):
+        """{source name: rows read} for the checkpoint, or None if this
+        process has not iterated (e.g. the streams live in workers)."""
+        if not self._streams:
+            return None
+        return {s.source.name: s.rows_read for s in self._streams}
 
     def __iter__(self):
-        its = [iter(self._stream(s, salt)) for salt, s in enumerate(self.sources)]
+        self._streams = [self._stream(s, self._salt(i, s)) for i, s in enumerate(self.sources)]
+        its = [iter(s) for s in self._streams]
         if len(its) == 1:
             for window in its[0]:
                 yield torch.from_numpy(window.astype(np.int64))
@@ -403,6 +510,10 @@ class SFTPackDataset(IterableDataset):
         self.chat_share = max(0.0, min(1.0, float(chat_share)))
         self.shuffle_buffer = shuffle_buffer
         self.seed = seed
+        # {"chat": rows read, "doc": rows read} from a checkpoint; main
+        # process only (see PackedPretrainDataset.resume_state).
+        self.resume_state = None
+        self._cursors = None
 
     def _shard(self, files: List[str]) -> List[str]:
         info = get_worker_info()
@@ -410,70 +521,83 @@ class SFTPackDataset(IterableDataset):
             return files[info.id::info.num_workers]
         return files
 
-    def _chat_iter(self):
+    def _chat_files(self) -> List[str]:
+        files = self._shard(list(_iter_files(self.chat_globs)))
+        if not files:
+            raise FileNotFoundError(
+                f"no SFT chat files matched {self.chat_globs}. "
+                f"Build them first: scripts/sft_data.py")
+        return files
+
+    def _doc_files(self) -> List[str]:
+        files = self._shard(list(_iter_files(self.doc_globs)))
+        if not files:
+            raise FileNotFoundError(
+                f"no SFT document files matched {self.doc_globs}")
+        return files
+
+    def data_state(self):
+        if not self._cursors:
+            return None
+        return {k: c.pos for k, c in self._cursors.items()}
+
+    def _chat_iter(self, cursor: _RowCursor):
         rng = random.Random(self.seed + 11)
         buf: list = []
         target = max(1, self.shuffle_buffer)
-        prompt_marker = "Assistant:"
         eos = self.tokenizer.eos_id
-        while True:
-            files = self._shard(list(_iter_files(self.chat_globs)))
-            if not files:
-                raise FileNotFoundError(
-                    f"no SFT chat files matched {self.chat_globs}. "
-                    f"Build them first: scripts/sft_data.py")
-            rng.shuffle(files)
-            for path in files:
-                for row in _read_any(path):
-                    msgs = row.get("messages") or []
-                    if len(msgs) < 2:
-                        continue
-                    u = (msgs[0].get("content") or "").strip()
-                    a = (msgs[-1].get("content") or "").strip()
-                    if not u or not a:
-                        continue
-                    ids = self.tokenizer.encode(f"User: {u}\nAssistant: {a}")
-                    n_prompt = len(self.tokenizer.encode(f"User: {u}\nAssistant:"))
-                    if len(ids) + 1 > self.chat_len:
-                        continue
-                    labels = [-100] * n_prompt + list(ids[n_prompt:]) + [eos]
-                    item = {"ids": list(ids) + [eos], "labels": labels}
-                    buf.append(item)
-                    if len(buf) >= target:
-                        i = rng.randrange(len(buf))
-                        buf[i], buf[-1] = buf[-1], buf[i]
-                        yield buf.pop()
-            yield from buf
-            buf = []
+        for row in cursor:
+            if row is None:          # epoch boundary: drain the buffer
+                yield from buf
+                buf = []
+                continue
+            msgs = row.get("messages") or []
+            if len(msgs) < 2:
+                continue
+            u = (msgs[0].get("content") or "").strip()
+            a = (msgs[-1].get("content") or "").strip()
+            if not u or not a:
+                continue
+            ids = self.tokenizer.encode(f"User: {u}\nAssistant: {a}")
+            n_prompt = len(self.tokenizer.encode(f"User: {u}\nAssistant:"))
+            if len(ids) + 1 > self.chat_len:
+                continue
+            labels = [-100] * n_prompt + list(ids[n_prompt:]) + [eos]
+            item = {"ids": list(ids) + [eos], "labels": labels}
+            buf.append(item)
+            if len(buf) >= target:
+                i = rng.randrange(len(buf))
+                buf[i], buf[-1] = buf[-1], buf[i]
+                yield buf.pop()
 
-    def _doc_iter(self):
+    def _doc_iter(self, cursor: _RowCursor):
         eos = self.tokenizer.eos_id
         leftover = np.empty(0, dtype=np.int64)
-        rng = random.Random(self.seed + 5)
-        while True:
-            files = self._shard(list(_iter_files(self.doc_globs)))
-            if not files:
-                raise FileNotFoundError(
-                    f"no SFT document files matched {self.doc_globs}")
-            rng.shuffle(files)
-            for path in files:
-                for row in _read_any(path):
-                    t = row.get("text")
-                    if not t:
-                        continue
-                    ids = self.tokenizer.encode(t)
-                    if len(ids) == 0:
-                        continue
-                    leftover = np.concatenate([leftover, ids, [eos]])
-                    while len(leftover) >= self.seq_len:
-                        w = leftover[: self.seq_len]
-                        yield {"ids": w, "labels": w.copy()}
-                        leftover = leftover[self.seq_len:]
-            leftover = np.empty(0, dtype=np.int64)
+        for row in cursor:
+            if row is None:          # epoch boundary
+                leftover = np.empty(0, dtype=np.int64)
+                continue
+            t = row.get("text")
+            if not t:
+                continue
+            ids = self.tokenizer.encode(t)
+            if len(ids) == 0:
+                continue
+            leftover = np.concatenate([leftover, ids, [eos]])
+            while len(leftover) >= self.seq_len:
+                w = leftover[: self.seq_len]
+                yield {"ids": w, "labels": w.copy()}
+                leftover = leftover[self.seq_len:]
 
     def __iter__(self):
-        chat_it = iter(self._chat_iter())
-        doc_it = iter(self._doc_iter())
+        state = (self.resume_state or {}) if get_worker_info() is None else {}
+        self._cursors = {
+            # same seeds as before: chat file order seed+11, doc seed+5
+            "chat": _RowCursor(self._chat_files, self.seed + 11, state.get("chat", 0)),
+            "doc": _RowCursor(self._doc_files, self.seed + 5, state.get("doc", 0)),
+        }
+        chat_it = iter(self._chat_iter(self._cursors["chat"]))
+        doc_it = iter(self._doc_iter(self._cursors["doc"]))
         for idx in _round_robin([self.chat_share, 1.0 - self.chat_share]):
             item = next(chat_it) if idx == 0 else next(doc_it)
             yield {"ids": np.asarray(item["ids"], dtype=np.int64),
@@ -503,6 +627,7 @@ def build_heldout(globs: List[str], tokenizer, seq_len: int, text_key: str,
     eos = tokenizer.eos_id
     buf = np.empty(0, dtype=np.int64)
     windows = []
+    dropped_eos = 0
     for path in files:
         for row in _read_any(path):
             t = row.get(text_key)
@@ -510,12 +635,28 @@ def build_heldout(globs: List[str], tokenizer, seq_len: int, text_key: str,
                 continue
             buf = np.concatenate([buf, tokenizer.encode(t), [eos]])
             while len(buf) >= seq_len:
-                windows.append(buf[:seq_len])
+                w = buf[:seq_len]
                 buf = buf[seq_len:]
+                # A document longer than seq_len gets split, and the EOS that
+                # should have ended it falls inside a window and disappears.
+                # Harmless for a FIXED comparison set (every run loses the same
+                # ones, so numbers stay comparable) - but this is not a clean
+                # document-level PPL. Counted and reported so nobody mistakes
+                # it for one, whatever tokenizer's terminator is in use.
+                dropped_eos += int((w == eos).sum())
+                windows.append(w)
                 if len(windows) >= max_windows:
-                    return torch.from_numpy(np.stack(windows).astype(np.int64))
+                    return _heldout_tensor(windows, seq_len, dropped_eos)
         if len(windows) >= max_windows:
             break
     if not windows:
         return None
-    return torch.from_numpy(np.stack(windows[:max_windows]).astype(np.int64))
+    return _heldout_tensor(windows, seq_len, dropped_eos)
+
+
+def _heldout_tensor(windows, seq_len, dropped_eos):
+    if dropped_eos:
+        print(f"[data] heldout: {len(windows)}x{seq_len} windows "
+              f"({dropped_eos} document terminators fell at window cuts: "
+              f"docs longer than seq_len are split mid-document)", flush=True)
+    return torch.from_numpy(np.stack(windows).astype(np.int64))

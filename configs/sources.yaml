@@ -20,6 +20,44 @@ sources:
       as the held-out set)
     globs: ["data/raw/fineweb-edu/sample/100BT/*.parquet"]
 
+  fineweb-edu-2:
+    description: >-
+      More FineWeb-Edu 100BT files (000_00003 onward), a separate source so the
+      original fineweb-edu files keep their recorded read position. Fetch with
+      scripts/download_data.py --files 5 --out data/raw/fineweb-edu-2 (it skips
+      files already in data/raw or data/heldout)
+    globs: ["data/raw/fineweb-edu-2/**/*.parquet"]
+
+  cosmopedia-v2:
+    description: >-
+      Cosmopedia v2 (SmolLM corpus) synthetic textbooks / wikiHow / stories,
+      ~0.27B tokens per file; shards are topic-mixed
+    globs: ["data/raw/cosmopedia-v2/**/*.parquet"]
+
+  wikipedia-en:
+    description: English Wikipedia 20231101 (wikimedia/wikipedia), article text
+    globs: ["data/raw/wikipedia-en/**/*.parquet"]
+
+  natural-reasoning-pt:
+    description: >-
+      Natural Reasoning, the hash-split pretraining half as plain
+      question + answer text (scripts/prepare_sources.py natural-reasoning).
+      The other half is data/sft/natural_reasoning_anneal.jsonl
+    globs: ["data/raw/natural-reasoning-pt/*.jsonl"]
+
+  qasc-corpus:
+    description: >-
+      QASC 17M-sentence science corpus, shuffled and grouped 32 sentences per
+      document (scripts/prepare_sources.py qasc)
+    globs: ["data/raw/qasc-corpus/*.jsonl"]
+
+  proofwriter:
+    description: >-
+      ProofWriter train split rendered as text: one theory per document with
+      every question, answer and step-by-step proof; ~50M tokens total
+      (scripts/prepare_sources.py proofwriter)
+    globs: ["data/raw/proofwriter/*.jsonl"]
+
   reddit-curated:
     description: >-
       Reddit restricted to the curated 1457-subreddit list, built with

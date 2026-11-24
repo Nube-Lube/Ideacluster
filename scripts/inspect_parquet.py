@@ -7,16 +7,16 @@ Uses pyarrow only (no pandas), and streams in batches so pointing it at all
 6 files (12.9 GB) will not blow up your RAM.
 
 Usage (from the repo root):
-  python scripts\inspect_parquet.py                          # survey all files
-  python scripts\inspect_parquet.py --schema                 # columns + types
-  python scripts\inspect_parquet.py --rows 5                 # sample rows
-  python scripts\inspect_parquet.py --cols text,score
-  python scripts\inspect_parquet.py --filter "score>0.8"     # only good rows
-  python scripts\inspect_parquet.py --longest 3              # biggest documents
-  python scripts\inspect_parquet.py --tokens                 # tokenizer's view
-  python scripts\inspect_parquet.py --stats                  # score/lang stats
-  python scripts\inspect_parquet.py --search "einstein" --rows 3
-  python scripts\inspect_parquet.py --dump sample.jsonl --dump-rows 1000
+  python scripts/inspect_parquet.py                          # survey all files
+  python scripts/inspect_parquet.py --schema                 # columns + types
+  python scripts/inspect_parquet.py --rows 5                 # sample rows
+  python scripts/inspect_parquet.py --cols text,score
+  python scripts/inspect_parquet.py --filter "score>0.8"     # only good rows
+  python scripts/inspect_parquet.py --longest 3              # biggest documents
+  python scripts/inspect_parquet.py --tokens                 # tokenizer's view
+  python scripts/inspect_parquet.py --stats                  # score/lang stats
+  python scripts/inspect_parquet.py --search "einstein" --rows 3
+  python scripts/inspect_parquet.py --dump sample.jsonl --dump-rows 1000
 """
 from __future__ import annotations
 
@@ -358,7 +358,7 @@ def main():
     files = resolve_files(patterns)
     if not files:
         print(f"[inspect] no files matched {patterns}")
-        print("  run: python scripts\\download_data.py   (see README)")
+        print("  run: python scripts/download_data.py   (see README)")
         return 1
 
     # Interrupted HF downloads are not data - the loader skips them too.

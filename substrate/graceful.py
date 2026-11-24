@@ -20,6 +20,14 @@ class InterruptGuard:
     def install(self) -> "InterruptGuard":
         if self._installed:
             return self
+        # SIGWINCH: a terminal resize (very likely over SSH, and on Linux when
+        # a progress bar or tensorboard nudges the window) would otherwise
+        # raise InterruptedError inside a multi-hour read() on some Python
+        # builds. Nothing here draws to the terminal, so ignore it.
+        try:
+            signal.signal(signal.SIGWINCH, signal.SIG_IGN)
+        except (AttributeError, ValueError, OSError):
+            pass                             # Windows / non-main thread
         sigs = [signal.SIGINT]
         if hasattr(signal, "SIGBREAK"):
             sigs.append(signal.SIGBREAK)   # Ctrl+Break on Windows

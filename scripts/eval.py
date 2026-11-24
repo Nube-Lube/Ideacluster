@@ -1,8 +1,8 @@
 r"""Standalone held-out evaluation of a checkpoint.
 
 Usage (from the repo root, cmd.exe):
-  python scripts\eval.py --config configs\debug.yaml
-  python scripts\eval.py --config configs\180m.yaml --name sweep1b --data "data\holdout\*.parquet" --windows 128
+  python scripts/eval.py --config configs/debug.yaml
+  python scripts/eval.py --config configs/180m.yaml --name sweep1b --data "data/holdout/*.parquet" --windows 128
 
 The eval set is built the same way the trainer builds it during training
 (first N packed windows of the matched files, sorted order) - so the numbers

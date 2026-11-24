@@ -4,7 +4,7 @@ End-to-end in tiny scale: chat jsonl -> SFTPackDataset masks -> trainer fit
 records the sft mix -> --init-from loads pretrained weights -> a different
 chat share on resume is refused.
 
-    venv\\Scripts\\python.exe scripts\\test_sft.py
+    python scripts/test_sft.py
 """
 from __future__ import annotations
 

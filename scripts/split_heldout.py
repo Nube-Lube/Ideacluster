@@ -8,9 +8,9 @@ rather than learned, nothing in the logs would show it.
 This moves a small, DETERMINISTIC slice of the curated corpus out of
 `data/raw/reddit/` and into `data/heldout/reddit/`:
 
-    python scripts\split_heldout.py            # 2% by default
-    python scripts\split_heldout.py --fraction 0.05
-    python scripts\split_heldout.py --dry-run
+    python scripts/split_heldout.py            # 2% by default
+    python scripts/split_heldout.py --fraction 0.05
+    python scripts/split_heldout.py --dry-run
 
 Why the docs are REMOVED from the source files rather than just copied aside:
 other configs use the catch-all `data/raw/**/*.jsonl` glob, so a heldout file
@@ -23,8 +23,7 @@ documents, and re-running after collecting a new month just adds that month's
 excluded from train, whether or not this script has run before.
 
 Then measure it:
-    python scripts\eval.py --config configs\370m.yaml ^
-        --data "data\heldout\reddit\*.jsonl" --windows 128
+    python scripts/eval.py --config configs/370m.yaml --data "data/heldout/reddit/*.jsonl" --windows 128
 """
 import argparse
 import glob
@@ -131,8 +130,9 @@ def main() -> int:
     print(f"[split] wrote {args.out}")
 
     print(f"\n[split] measure the reddit half with:")
-    print(f"  python scripts\\eval.py --config configs\\370m.yaml "
-          f"--data \"{os.path.dirname(args.out)}\\*.jsonl\" --windows 128")
+    print(f"  python scripts/eval.py --config configs/370m.yaml "
+          f"--data \"{os.path.join(os.path.dirname(args.out), '*.jsonl')}\" "
+          f"--windows 128")
     return 0
 
 

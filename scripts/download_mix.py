@@ -10,10 +10,10 @@ number of shards per subset:
   mini              1/1/1 + 2 procedural (smoke test)
 
 Examples:
-  python scripts\\download_mix.py --profile pool14
-  python scripts\\download_mix.py --profile run72
-  python scripts\\download_mix.py --only pp2 --arxiv 4 --owm 5 --algstack 5
-  python scripts\\download_mix.py --dry-run
+  python scripts/download_mix.py --profile pool14
+  python scripts/download_mix.py --profile run72
+  python scripts/download_mix.py --only pp2 --arxiv 4 --owm 5 --algstack 5
+  python scripts/download_mix.py --dry-run
 
 Everything lands under data/downloads/<source>/ and is safe to re-run:
 huggingface_hub resumes partial files.
@@ -157,8 +157,8 @@ def main() -> None:
         )
 
     print("\n[download_mix] done. Next:")
-    print("  python scripts\\prepare_mix.py --dry-run")
-    print("  python scripts\\prepare_mix.py")
+    print("  python scripts/prepare_mix.py --dry-run")
+    print("  python scripts/prepare_mix.py")
 
 
 if __name__ == "__main__":

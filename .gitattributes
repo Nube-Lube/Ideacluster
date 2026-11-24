@@ -1,0 +1,20 @@
+# One repo edited from two operating systems. Store text files with LF in the
+# repository so a Windows edit does not appear as a whole-file change on Linux
+# and vice versa. After adding this, run once (either OS):
+#     git add --renormalize .
+* text=auto
+
+# never line-ending converted
+*.pt binary
+*.pth binary
+*.safetensors binary
+*.parquet binary
+*.jsonl -text
+*.json -text
+*.zst binary
+*.gz binary
+*.tar binary
+*.png binary
+*.jpg binary
+*.pdf binary
+*.tfevents* binary

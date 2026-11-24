@@ -3,8 +3,8 @@
 Uses the same template the SFT run was trained on (scripts/sft_data.py +
 substrate/data.py): "User: <text>\nAssistant:" and stops on <eos>.
 
-    venv\\Scripts\\python.exe scripts\\chat.py --config configs\\180m-sft.yaml
-    venv\\Scripts\\python.exe scripts\\chat.py --ckpt ckpts\\sub180m-chat-0\\..._step00003000.pt
+    python scripts/chat.py --config configs/180m-sft.yaml
+    python scripts/chat.py --ckpt ckpts/sub180m-chat-0/..._step00003000.pt
 """
 from __future__ import annotations
 

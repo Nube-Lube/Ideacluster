@@ -3,7 +3,7 @@ exclusion, system handling and emoji stripping.
 
 Runs entirely on synthetic fixtures - no download needed.
 
-    venv\\Scripts\\python.exe scripts\\test_sft_convert.py
+    python scripts/test_sft_convert.py
 """
 from __future__ import annotations
 

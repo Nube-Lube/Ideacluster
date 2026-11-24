@@ -11,9 +11,9 @@ read .jsonl.zst at all.  Natural Reasoning is written as chat rows instead of
 SFTPackDataset masks everything before the assistant turn.
 
 Examples:
-  python scripts\\prepare_mix.py --dry-run
-  python scripts\\prepare_mix.py
-  python scripts\\prepare_mix.py --only pp2 --limit 2000   # smoke test
+  python scripts/prepare_mix.py --dry-run
+  python scripts/prepare_mix.py
+  python scripts/prepare_mix.py --only pp2 --limit 2000   # smoke test
 """
 from __future__ import annotations
 

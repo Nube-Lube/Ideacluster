@@ -7,7 +7,7 @@ concatenates them, drops duplicate post ids, drops anything whose post id is
 in the reddit heldout split (eval contamination), shuffles and writes the
 final file consumed by configs/180m-sft.yaml (data.sft_chat_glob).
 
-    venv\\Scripts\\python.exe scripts\\sft_data.py
+    python scripts/sft_data.py
 """
 from __future__ import annotations
 

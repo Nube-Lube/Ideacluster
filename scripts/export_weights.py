@@ -4,8 +4,8 @@ A training checkpoint carries the Adam state too (~8.5 GB at 700m); the
 weights alone in bf16 are ~1.4 GB. The result loads with the normal scripts
 (generate.py / eval.py / chat.py --ckpt <file>), on CPU when there is no GPU.
 
-    python scripts\export_weights.py --config configs\700m.yaml            # latest ckpt
-    python scripts\export_weights.py --ckpt ckpts\sub700m-0\sub700m-0_step00005000.pt
+    python scripts/export_weights.py --config configs/700m.yaml            # latest ckpt
+    python scripts/export_weights.py --ckpt ckpts/sub700m-0/sub700m-0_step00005000.pt
 
 Safe to run while training: CPU only, reads the checkpoint memory-mapped.
 Writes to exports\<ckpt name>-weights.pt unless --out is given.

@@ -24,6 +24,21 @@ class ModelConfig:
     rope_theta: float = 10000.0
     tie_embeddings: bool = True
 
+    # head_dim 0 = d_model // n_heads (the original, "square" attention).
+    # Set it explicitly for models that break that identity, e.g. Qwen3-0.6B:
+    # d_model 1024, 16 heads, head_dim 128 -> q_proj 1024->2048.
+    head_dim: int = 0
+    # "interleaved" = frequency c rotates (2c, 2c+1)  [what substrate trained
+    # with]      "half"        = HuggingFace/Qwen halves (c, c+hd/2)
+    rope_style: str = "interleaved"
+    # Per-head RMSNorm on q and k before RoPE (Qwen3). Adds blocks.*.attn.q_norm
+    # / .k_norm parameters, so it is part of the config hash.
+    qk_norm: bool = False
+    # SDPA backend preference: cudnn_first | flash_first | efficient_first |
+    # default. Which kernel actually wins differs between the Windows and
+    # Linux torch builds, so measure tok/s and pick per machine.
+    attn_backend: str = "cudnn_first"
+
     # pluggable token-level module. "dense" = standard SwiGLU FFN.
     # The idea cluster registers its own name later (see IDEA_CLUSTER.md).
     ffn: str = "dense"
@@ -160,6 +175,14 @@ def _validate(cfg: SubstrateConfig) -> None:
     assert m.n_heads % m.n_kv_heads == 0, "n_heads must divide into n_kv_heads groups (GQA)"
     assert m.seq_len >= 64
     assert m.nope_every >= 0, "model.nope_every must be >= 0"
+    assert m.head_dim >= 0, "model.head_dim must be >= 0 (0 = d_model // n_heads)"
+    assert m.head_dim % 2 == 0, "model.head_dim must be even (RoPE pairs dims)"
+    assert m.rope_style in ("interleaved", "half"), (
+        f"model.rope_style must be 'interleaved' or 'half', got {m.rope_style!r}")
+    assert m.attn_backend in ("cudnn_first", "flash_first", "efficient_first",
+                              "default"), (
+        f"model.attn_backend must be cudnn_first|flash_first|efficient_first"
+        f"|default, got {m.attn_backend!r}")
     assert t.steps is None or t.tokens is None or t.steps is not None, "set steps or tokens, not both goals"
     if t.steps is None and t.tokens is None:
         raise ValueError("set train.steps or train.tokens")
@@ -177,10 +200,15 @@ def _validate(cfg: SubstrateConfig) -> None:
 def config_stable_hash(cfg: SubstrateConfig) -> str:
     """Hash of the model-affecting parts (data/train cadence excluded)."""
     model = dataclasses.asdict(cfg.model)
-    # nope_every was added after the original hash.  Omit it at its default so
+    # Fields added after the original hash: omit each one at its default so
     # checkpoints written before the field existed still resume.
-    if not model.get("nope_every"):
-        model.pop("nope_every", None)
+    for field_name, default in (("nope_every", 0), ("head_dim", 0),
+                                ("rope_style", "interleaved"),
+                                ("qk_norm", False)):
+        if model.get(field_name) == default:
+            model.pop(field_name, None)
+    # Attention kernel choice changes speed, not the model: never hashes.
+    model.pop("attn_backend", None)
     payload = {
         "model": model,
         "seq_len": cfg.model.seq_len,

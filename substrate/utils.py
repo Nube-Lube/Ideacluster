@@ -142,7 +142,8 @@ def resolve_run(out_dir: str, base: str, new: bool = False, run: int | None = No
         raise SystemExit(
             f"no run with index {run} for base {base!r} under {out_dir}.\n"
             f"  available: {avail}\n"
-            f"  (list them with: python scripts\\train.py --config <cfg> --list-runs)")
+            f"  (list them with: python {os.path.join('scripts', 'train.py')} "
+            f"--config <cfg> --list-runs)")
     if runs and not new:
         _, name, path = runs[-1]
         return name, path, True

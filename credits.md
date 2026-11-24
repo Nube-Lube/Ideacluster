@@ -135,7 +135,31 @@ Total: ~813 MB.
 |---|---|---|
 | Tokenizer | own 32k byte-level BPE, trained with `tokenizers` (HuggingFace) | MIT |
 | Distillation model | locally served `qwen3.8-27b-nvfp4` (`C:\Users\secre\ninfer`) | per upstream model card |
+| `Qwen/Qwen3-0.6B` (base weights, imported by `scripts/convert_qwen.py`) | <https://huggingface.co/Qwen/Qwen3-0.6B> | Apache-2.0 |
 | `datasets` / `huggingface_hub` / `pyarrow` / `tokenizers` | HuggingFace | Apache-2.0 / MIT |
+
+### 3.1 `Qwen/Qwen3-0.6B` — architecture testbed
+
+- **Repo:** <https://huggingface.co/Qwen/Qwen3-0.6B> (downloaded 2026-11-24,
+  `model.safetensors` = 1,503,300,328 bytes, bf16, single shard).
+- **Size / shape:** 596M parameters (untied-equivalent, embeddings tied),
+  28 layers, d_model 1024, 16 query / 8 KV heads of head_dim 128, SwiGLU
+  intermediate 3072, per-head QK-norm, RoPE theta 1e6, vocab 151,936
+  (`tokenizers` reports 151,669 ids including specials), trained context 40,960.
+- **License:** Apache-2.0 (see `models/Qwen3-0.6B/LICENSE`). Redistribution of
+  the weights is not part of this repo (`models/` is gitignored); derivatives
+  such as `ckpts/qwen3-0.6b/*` inherit the same notice, so keep this entry next
+  to any release that ships one.
+- **Citation:** Yang, R. et al. *Qwen3 Technical Report.* arXiv:2505.09388, 2025.
+- **Why it is here:** a published, coherent 0.6B model to test the idea cluster
+  inside. Its MLP is exactly substrate's `DenseSwiGLU(hidden=3072)`, so an
+  idea-cluster module can be swapped into a real modern backbone and A/B'd
+  against dense at matched FLOPs, and continued-pretrained on the substrate mix
+  at a price (~0.6B) where a falsification experiment is an afternoon, not a
+  week. Not used for any corpus collection or scoring.
+- **Not interchangeable with the own-BPE runs:** its 151,669-id BPE segments
+  text differently, so token counts and ppl are only comparable within a
+  tokenizer. Mixes, heldout files and window counts are comparable across both.
 
 ---
 

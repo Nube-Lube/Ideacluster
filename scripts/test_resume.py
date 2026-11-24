@@ -5,7 +5,7 @@ different data mixes must never be resumed into each other. The model
 config hash does not see the data, so the mix is recorded in the checkpoint
 and compared on resume.
 
-    venv\\Scripts\\python.exe scripts\\test_resume.py
+    python scripts/test_resume.py
 """
 from __future__ import annotations
 
@@ -92,7 +92,8 @@ def main() -> int:
 
         print("\n[3] resuming with a DIFFERENT mix is refused")
         cfg2 = tiny_cfg("m", os.path.join(tmp, "c1"), {"fineweb-edu": 1.0}, steps=6)
-        cfg2.data.mix = {"fineweb-edu": 0.67, "reddit-curated": 0.33}
+        # any second source that has data on disk (reddit was removed)
+        cfg2.data.mix = {"fineweb-edu": 0.67, "proof-pile-2-owm": 0.33}
         cfg2.data.sources_file = os.path.join(ROOT, "configs", "sources.yaml")
         cfg2.assume_mix = False
         try:

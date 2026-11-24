@@ -6,8 +6,7 @@ Legacy (first N docs of whatever the globs match - FineWeb-only in practice):
 Mix-weighted (recommended): sample each source of a config's data.mix in
 proportion to its weight, spread across several files per source, so code,
 LaTeX and procedural text get merges of their own:
-    python scripts/train_bpe.py --config configs/700m.yaml --split-digits ^
-        --out tokenizer-mix32k.json
+    python scripts/train_bpe.py --config configs/700m.yaml --split-digits --out tokenizer-mix32k.json
 
 --split-digits pre-splits every digit (12345 -> 1 2 3 4 5), so numbers always
 tokenize the same way - better for arithmetic, ~5% worse compression.

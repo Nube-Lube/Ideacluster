@@ -129,7 +129,15 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
             print(f"[trainer] compile skipped: {e}")
     if not quiet:
         print(json.dumps(count_params(model), indent=2))
-        print(f"[trainer] device={device} amp={amp} grad_ckpt={model.grad_ckpt}")
+        native_gqa = any(b.attn.native_gqa for b in model.blocks)
+        mc = cfg.model
+        print(f"[trainer] device={device} amp={amp} grad_ckpt={model.grad_ckpt} "
+              f"attn={'cudnn+gqa' if native_gqa else 'sdpa-default'} "
+              f"(attn_backend={mc.attn_backend})")
+        print(f"[trainer] attention: head_dim="
+              f"{mc.head_dim or mc.d_model // mc.n_heads} "
+              f"rope_style={mc.rope_style} qk_norm={mc.qk_norm} "
+              f"nope_every={mc.nope_every}")
 
     opt = build_optimizer(model, cfg)
     heldout = build_heldout(cfg.data.heldout_glob, tokenizer, cfg.model.seq_len,
@@ -189,6 +197,13 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
                   "data_train_glob": (list(cfg.data.sft_chat_glob) +
                                       list(cfg.data.train_glob)) if sft_mode
                   else list(cfg.data.train_glob)}
+    # file count per source: a recorded read position only means something
+    # while the source's file list is the one it was recorded against
+    data_files = ({} if sft_mode else
+                  {s.name: len(_iter_files(s.globs)) for s in sources})
+    if data_files:
+        ckpt_extra["data_files"] = data_files
+    carried_state = {}   # positions of sources dropped from the mix, kept for later
     if last is None and cfg.train.init_from:
         if not os.path.isfile(cfg.train.init_from):
             print(f"[trainer] --init-from found no file: {cfg.train.init_from}")
@@ -221,15 +236,61 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
             print(f"[trainer] --assume-mix: adopting {_fmt_mix(want_mix)} for "
                   f"{last}; it will be recorded in every checkpoint from now on.")
         elif {k: round(float(v), 6) for k, v in had_mix.items()} != want_mix:
-            print(f"[trainer] data mix changed since checkpoint ({last}); refusing.\n"
-                  f"    checkpoint: {_fmt_mix(had_mix)}\n"
-                  f"    config:     {_fmt_mix(want_mix)}\n"
-                  f"  Resume it with its original mix (--mix ...), or pass "
-                  f"--new to start a fresh run.")
-            raise SystemExit(1)
+            if sft_mode or not getattr(cfg, "change_mix", False):
+                print(f"[trainer] data mix changed since checkpoint ({last}); refusing.\n"
+                      f"    checkpoint: {_fmt_mix(had_mix)}\n"
+                      f"    config:     {_fmt_mix(want_mix)}\n"
+                      f"  Resume it with its original mix (--mix ...), pass "
+                      f"--change-mix to switch this run to the new mix on purpose, "
+                      f"or pass --new to start a fresh run.")
+                raise SystemExit(1)
+            if not quiet:
+                names = list(dict.fromkeys(list(had_mix) + list(want_mix)))
+                print(f"[trainer] --change-mix: switching the data mix at step "
+                      f"{payload['step']}")
+                for n in names:
+                    a, b = float(had_mix.get(n, 0.0)), float(want_mix.get(n, 0.0))
+                    tag = ("new" if n not in had_mix else
+                           "dropped" if n not in want_mix else "")
+                    print(f"    {n:28s} {a:6.1%} -> {b:6.1%}  {tag}")
         start_step = payload["step"] + 1
         if not quiet:
             print(f"[trainer] resumed from {last} at step {start_step}")
+        # Data position. Without this the stream restarts from the top with
+        # the same seed and replays exactly the documents already trained on.
+        data_state = payload.get("data_state")
+        if data_state and not sft_mode:
+            # keep each source on the shuffle seed it was recorded with: older
+            # checkpoints salted by position in the mix they were saved with
+            salts = payload.get("data_salts")
+            if salts is None and had_mix is not None:
+                salts = {n: i for i, n in enumerate(had_mix)}
+            train_ds.salts = dict(salts) if salts is not None else None
+            rec_files = payload.get("data_files") or {}
+            for n in list(data_state):
+                if n not in data_files:
+                    carried_state[n] = data_state[n]
+                elif n in rec_files and rec_files[n] != data_files[n]:
+                    if not quiet:
+                        print(f"[trainer] data: {n} has {data_files[n]} files now vs "
+                              f"{rec_files[n]} when recorded - restarting its read "
+                              f"position (its file order changed)")
+                    data_state = {k: v for k, v in data_state.items() if k != n}
+        if data_state and cfg.data.num_workers == 0:
+            train_ds.resume_state = data_state
+            if not quiet:
+                print("[trainer] data: continuing from the recorded read position "
+                      f"({', '.join(f'{k} {v:,} rows' for k, v in data_state.items())})")
+        else:
+            # No recorded position (older checkpoint, or worker processes whose
+            # streams the trainer can't observe): a fresh shuffle order at
+            # least avoids a step-for-step replay of the start of the run.
+            train_ds.seed = cfg.train.seed + start_step
+            if not quiet:
+                why = ("num_workers > 0" if data_state else
+                       "checkpoint has no data position")
+                print(f"[trainer] data: {why} - reshuffling (seed "
+                      f"{train_ds.seed}) instead of replaying from the top")
 
     if not quiet:
         print(f"[trainer] total_steps={total_steps} "
@@ -244,9 +305,20 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
                         "```json\n" + json.dumps(dataclasses.asdict(cfg),
                                                  indent=2, default=str) + "\n```")
 
+    def _with_data(extra):
+        """Checkpoint extras + the data read position (main-process streams
+        only; with workers the positions live in other processes)."""
+        state = train_ds.data_state() if cfg.data.num_workers == 0 else None
+        if state and carried_state:
+            state = {**carried_state, **state}
+        return {**extra, "data_state": state} if state else extra
+
+    if not sft_mode:
+        ckpt_extra["data_salts"] = train_ds.data_salts()
+
     model.train()
     it = iter(loader)
-    t0 = time.time()
+    t0 = time.perf_counter()  # monotonic: immune to wall-clock jumps
     tokens_seen = start_step * per_step_tokens
     best_held = float("inf")
     log = []
@@ -257,7 +329,7 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
 
     for step in range(start_step, total_steps):
         if guard.requested:
-            p = save_ckpt(run_dir, cfg.name, step, model, opt, cfg, ckpt_extra)
+            p = save_ckpt(run_dir, cfg.name, step, model, opt, cfg, _with_data(ckpt_extra))
             if not quiet:
                 print(f"  saved {p}", flush=True)
             paused = True
@@ -300,7 +372,7 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
 
         # ---- cadence
         if (step + 1) % cfg.train.log_every == 0:
-            el = time.time() - t0
+            el = time.perf_counter() - t0
             tps = (step + 1 - start_step) * per_step_tokens / el
             if not quiet:
                 print(f"step {step + 1:6d} | loss {loss_v:6.3f} | lr {lr:.2e} | "
@@ -322,7 +394,7 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
                     writer.flush()
 
         if (step + 1) % cfg.train.save_every == 0 or step + 1 == total_steps:
-            p = save_ckpt(run_dir, cfg.name, step + 1, model, opt, cfg, ckpt_extra)
+            p = save_ckpt(run_dir, cfg.name, step + 1, model, opt, cfg, _with_data(ckpt_extra))
             if not quiet:
                 print(f"  saved {p}", flush=True)
 

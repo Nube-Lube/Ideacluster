@@ -1,9 +1,10 @@
 name: sub700m
 # 32k byte-level BPE trained on THIS mix (400M chars, mix-weighted) with every
 # digit split; ~15% fewer tokens than the FineWeb-only tokenizer.json, ~70%
-# fewer on code. Rebuild: python scripts\train_bpe.py --config configs\700m.yaml
+# fewer on code. Rebuild: python scripts/train_bpe.py --config configs/700m.yaml
 #   --split-digits --chars 400e6 --skip-docs 10240 --out tokenizer-mix32k.json
-# Runs started on tokenizer.json (sub700m-0) are NOT resumable with this file.
+# Checkpoints made on the old tokenizer.json are NOT resumable with this file
+# (the live run, sub700m-0, was started fresh on tokenizer-mix32k.json).
 tokenizer: tokenizer-mix32k.json
 model:
   d_model: 1536          # ~705M total (verified, meta-device count)
@@ -21,21 +22,31 @@ data:
   heldout_glob: ["data/heldout/fineweb-edu/*.parquet"]
   shuffle_buffer: 20000  # per source (and per worker); 50k arXiv docs ~1.2GB
   heldout_windows: 128
-  # 11.80B-token base pool (90,000 x 131,072). Token shares, normalized at
-  # load: Procedural 25%, FineWeb 20%, arXiv 18.3%, OWM 16.7%, AlgStack 10%,
-  # SciCoding 10%. Epochs at this budget, measured with tokenizer-mix32k:
-  # FineWeb 1.36x (2 of 3 files - the third is the heldout), arXiv 0.94x,
-  # AlgStack 0.92x, SciCoding 0.92x, OWM 0.81x, Procedural 0.50x.
-  # Natural Reasoning (~1.03B text tokens) is NOT here: it is the masked
-  # anneal in configs/700m-anneal.yaml.  Check with:
-  #   python scripts\mix_data.py --config configs\700m.yaml
+  # 11.80B-token base pool (90,000 x 131,072).
+  # Steps 0-20,000 ran the original mix: Procedural 25%, FineWeb 20%, arXiv
+  # 18.3%, OWM 16.7%, AlgStack 10%, SciCoding 10%.
+  # From step 20,000 (resumed with --change-mix) this broader mix runs for the
+  # remaining ~8.9B tokens. Weights are token shares and add to 100:
+  #   FineWeb 49% total. fineweb-edu (the 2 original files, 58% still unread
+  #   at step 20k) keeps its read position; fineweb-edu-2 holds the new files.
+  #   ProofWriter is only ~50M tokens in total, so 1% (~1.7 passes) - 3%
+  #   would repeat it ~5 times.
+  # Natural Reasoning is split: natural-reasoning-pt is the pretraining half;
+  # the disjoint other half is the anneal's (configs/700m-anneal.yaml).
+  # Check epochs with: python scripts/mix_data.py --config configs/700m.yaml
   mix:
-    fineweb-edu: 2.4
-    proof-pile-2-arxiv: 2.2
-    proof-pile-2-owm: 2.0
-    proof-pile-2-algstack: 1.2
-    procedural-pile: 3.0
-    nemotron-scientific-coding: 1.2
+    fineweb-edu: 9
+    fineweb-edu-2: 40
+    cosmopedia-v2: 9
+    wikipedia-en: 5
+    natural-reasoning-pt: 5
+    qasc-corpus: 2
+    procedural-pile: 10
+    proofwriter: 1
+    proof-pile-2-owm: 6
+    proof-pile-2-arxiv: 3
+    proof-pile-2-algstack: 4
+    nemotron-scientific-coding: 6
 train:
   # Measured on the 5090 (compiled, fused loss), tok/s | peak reserved VRAM:
   #   bs 8 + grad_ckpt  21.9k | 17.6 GB     bs 4, no ckpt  25.9k | 27.8 GB  <- this
@@ -54,8 +65,9 @@ train:
   opt8bit: false         # fp32 Adam states fit on 32GB at this size
   compile: true          # needs triton-windows in the venv; ~25s+ to compile
                          # on the first step, then fixed shapes = no recompiles
-  eval_every: 1000
+  eval_every: 2000
   log_every: 50
-  save_every: 500        # ~1.5h of steps; ~8.5GB per ckpt (weights + Adam)
-  keep_last_k: 3         # ~25GB on disk; copy a milestone out every ~10k steps
+  save_every: 2000        # ~1.5h of steps; ~8.5GB per ckpt (weights + Adam)
+  keep_last_k: 1         # only the latest (~8.5GB; ~17GB briefly while saving).
+                         # copy a milestone out by hand if you want one kept
   seed: 1234

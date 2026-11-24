@@ -7,7 +7,7 @@ Stack: GQA + RoPE + RMSNorm + SwiGLU, pre-norm, tied embeddings, packed
 sequences. bf16 autocast, grad checkpointing, fused or 8-bit AdamW, cosine LR,
 atomic checkpoints with auto-resume, fixed heldout eval.
 
-## Quickstart (Windows 11, RTX 5090)
+## Quickstart (Windows 11 or Ubuntu, RTX 5090)
 
 ```powershell
 # 1. sanity check, zero downloads (~2-5 min)
@@ -27,6 +27,121 @@ python scripts\train.py --config configs\1.4b.yaml        # ceiling for 32 GB
 # 5. watch live curves in a second terminal (loss, lr, grad_norm, tok/s, heldout)
 tensorboard --logdir runs        # -> http://localhost:6006
 ```
+
+## Running on both Windows and Linux (dual boot, one repo)
+
+The code is the same on both; the **environment is not shared**. One venv per
+OS, and keep the Linux one on ext4 (NTFS has no symlinks, and a venv is
+symlinks + shebangs):
+
+```bash
+python3 -m venv ~/venvs/substrate
+source ~/venvs/substrate/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cu128   # sm120 build
+pip install tokenizers pyarrow pyyaml numpy huggingface_hub tensorboard zstandard
+python scripts/smoke_test.py                                            # zero downloads
+```
+
+Commands in this README are written `scripts\thing.py` in places; forward
+slashes work identically in cmd.exe and PowerShell, so `python scripts/thing.py`
+is the spelling that is right on both.
+
+What is portable across the two, and what is not:
+
+| | |
+|---|---|
+| **portable** | `ckpts/` (resume the same run on either OS — verified: config hashes match), `data/`, `runs/`, `tokenizer*.json`, every config |
+| **not portable** | `venv/` (rebuild per OS), torch.compile / triton caches (`~/.triton`, `~/.cache/torch`), the GPU's kernel choice |
+
+Things that behave differently on Linux, in the order they will bite:
+
+1. **No RAM-spill safety net.** Windows quietly spills activation memory into
+   system RAM instead of failing (the `configs/700m.yaml` notes describe a run
+   dropping to ~300 tok/s that way). Linux raises `CUDA OutOfMemoryError`
+   instead, which is better: raise `micro_bs` until it throws, then step back
+   one, or turn `grad_ckpt: true` on.
+2. **The attention backend is a per-machine choice.** `model.attn_backend`
+   (`cudnn_first` default, also `flash_first` / `efficient_first` / `default`)
+   orders SDPA's kernels. cuDNN wins on Windows/sm120; the Linux torch build
+   ships a different kernel set, so A/B it: run ~500 steps each way and keep
+   the `tok/s` that wins. The trainer prints which one it got
+   (`attn=cudnn+gqa`). It is a speed-only field and is excluded from the
+   config hash, so switching never costs you a run.
+3. **`num_workers > 0` is how you feed the GPU on Linux.** The default 0 is
+   required for exact data-position resume (see "Resume continues the data"),
+   and single-process parquet reading is fine off NVMe/NTFS. If the loader is
+   the bottleneck (GPU util sags between steps), set `data.num_workers: 2` —
+   files are sharded across workers, the token mix ratio still holds — but
+   then a resume reshuffles with a new seed instead of continuing the data
+   stream, so it is a trade, not a free win.
+4. **Another process holding the GPU is fatal, not slow.** If something else
+   (an inference server, a desktop compositor) is resident, training either
+   OOMs or crawls. For tests and anything CPU-only, pin it away with
+   `CUDA_VISIBLE_DEVICES= ` — every `scripts/test_*.py` is written to pass on
+   CPU.
+5. **Line endings.** The repo carries a `.gitattributes` (`* text=auto`) so a
+   Windows edit does not show as a whole-file diff on Linux. Run
+   `git add --renormalize .` once from either OS to settle the files that were
+   committed as CRLF.
+6. **Case.** NTFS ignores letter case, ext4 does not. Globs and directory
+   names in this repo are all lowercase; keep new data directories lowercase or
+   a config will work on Windows and find nothing on Linux.
+
+## Using a Qwen3 model as an architecture testbed
+
+`models/Qwen3-0.6B` (Apache-2.0) is imported with one script, which writes a
+config and a step-0 checkpoint and changes nothing else:
+
+```bash
+python scripts/convert_qwen.py --ppl data/heldout/reddit/reddit-heldout.jsonl
+# -> configs/qwen3-0.6b.yaml
+# -> ckpts/qwen3-0.6b/qwen3-0.6b_step00000000.pt   (Qwen's own weights)
+python scripts/train.py --config configs/qwen3-0.6b.yaml      # continues training
+python scripts/generate.py --config configs/qwen3-0.6b.yaml --prompt "Q: Why is the sky blue?\nA:"
+```
+
+Qwen3 and substrate are the same recipe (pre-norm, GQA, RoPE, RMSNorm 1e-6,
+SwiGLU, tied embeddings), so the import is a name mapping plus three real
+differences the converter handles:
+
+| difference | how substrate carries it |
+|---|---|
+| `head_dim` 128 while `d_model/n_heads` is 64 (q_proj 1024→2048) | `model.head_dim` (0 = `d_model/n_heads`, the old assumption) |
+| per-head QK-norm (`q_norm`/`k_norm`, shared across heads, applied before RoPE) | `model.qk_norm: true` adds `blocks.*.attn.q_norm` / `.k_norm` |
+| RoPE rotates the halves `(c, c+hd/2)`; substrate rotates adjacent pairs `(2c, 2c+1)` | `model.rope_style`: `interleaved` (default) with the q/k rows reordered, or `half` to keep HF's layout untouched (`--keep-rope-layout`) |
+
+Both layouts are the same rotation under a permutation of the head-dim axis, so
+the reordering is what makes the imported model behave like the original — and
+getting it wrong fails *silently* (fluent gibberish), which is why
+`python scripts/test_qwen_import.py` checks it against a reference written
+straight from `transformers/models/qwen3/modeling_qwen3.py`, and why `--ppl`
+exists. Numbers from the import on this repo (torch 2.11.0+cu128, CPU):
+
+| check | measured |
+|---|---|
+| ppl, three 512-token windows of `data/heldout/reddit` | 18.3 / 27.0 / 37.9 (mean 26.6) |
+| heldout ppl at step 1 of a 1024-token-window run, `data/heldout/fineweb-edu` | 16.9 |
+| `generate.py --temperature 0` on "The capital of France is" | `Paris. The capital of Italy is Rome…` |
+| `generate.py --selftest` (KV cache == full forward) | PASS 24/24 |
+
+A mis-converted rope layout shows up as ppl in the hundreds and word-salad
+output, never as an error.
+
+For the idea cluster this is the point of the exercise: `ffn_kwargs: {hidden: 3072}`
+*is* Qwen3's SwiGLU MLP, so a cluster module can be dropped into a real modern
+model at 0.6B and A/B'd against dense at matched FLOPs. Two rules:
+
+- Changing `model.ffn` changes the config hash, so start a **new** run
+  (`--new`) rather than resuming `qwen3-0.6b-0`; to begin the cluster from
+  Qwen's dense weights, use `--init-from ckpts/qwen3-0.6b/...pt` and make sure
+  the new module's extra parameters get their own init (the loader is strict).
+- Qwen's tokenizer is a 151k BPE, not the 32k one the 700m run uses. Token
+  counts and ppl are not comparable across the two; per-source *mixes* and
+  heldout windows are.
+
+The import refuses (rather than importing something subtly different) when a
+checkpoint uses `attention_bias`, `rope_scaling`, sliding-window attention,
+M-RoPE or MoE.
 
 ## Testing a trained model
 
@@ -462,6 +577,14 @@ if you change it.
   same command resumes from there. A second Ctrl+C force-quits as before, and
   either way you only ever lose steps back to the last periodic checkpoint
   (`keep_last_k` pruning still applies).
+- **Resume continues the data, it doesn't replay it**: every checkpoint
+  records how many rows each source has read (`data_state`), and a resume
+  skips straight past them (whole parquet files / row groups by footer
+  metadata - ~1s even late in a run). Only the docs sitting in the shuffle
+  buffer at pause time are skipped unseen (<= `shuffle_buffer` per source).
+  This needs `num_workers: 0` (the default); with workers, or from a
+  checkpoint written before this existed, a resume reshuffles with a new seed
+  instead. `scripts\test_data_resume.py` covers it.
 - **Watch**: `step | loss | lr | tok/s` every 50 steps; `heldout loss | ppl` at
   eval intervals. Loss ~10.5 at init; <3.5 within the first hour on 370m.
 - **TensorBoard**: every run also writes `runs\<name>-<n>` beside

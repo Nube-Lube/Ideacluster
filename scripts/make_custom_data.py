@@ -14,9 +14,9 @@ script funnels all four of your source types into that single shape:
     heldout.jsonl             <- small eval split (same format)
 
 Usage (from the repo root):
-  python scripts\\make_custom_data.py --inbox inbox --out data\\raw\\custom
-  python scripts\\make_custom_data.py --inbox inbox --dry-run
-  python scripts\\make_custom_data.py --inbox inbox --redact --min-chars 64
+  python scripts/make_custom_data.py --inbox inbox --out data/raw/custom
+  python scripts/make_custom_data.py --inbox inbox --dry-run
+  python scripts/make_custom_data.py --inbox inbox --redact --min-chars 64
 
 Notes:
 - Stdlib only (no pandas), mirrors the style of the other scripts/* tools.
@@ -411,7 +411,7 @@ def main():
             for d in split:
                 f.write(json.dumps({"text": d}, ensure_ascii=False) + "\n")
     print(f"[make_custom_data] wrote {args.out}/train.jsonl + heldout.jsonl")
-    print("  next: inspect with python scripts\\inspect_parquet.py "
+    print("  next: inspect with python scripts/inspect_parquet.py "
           f"--glob {args.out}/*.jsonl --rows 3")
 
 

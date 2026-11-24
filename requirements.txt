@@ -1,5 +1,23 @@
+# substrate — same environment on Windows and Linux (one repo on the shared
+# NTFS drive, ONE venv per OS: the venv is not portable between them).
+#
+#   Windows:  python -m venv venv        &  venv\Scripts\pip install -r requirements.txt
+#             (the existing venv/ already has torch 2.11.0+cu128 + triton-windows)
+#   Linux:    already built on this machine at ~/venvs/substrate
+#             (python 3.14, torch 2.11.0+cu128, triton 3.6.0) - use it as-is:
+#               source ~/venvs/substrate/bin/activate && python scripts/smoke_test.py
+#             To rebuild: python3 -m venv ~/venvs/substrate && pip install -r requirements.txt
+#
+# Keep the Linux venv on ext4, not on the shared drive: NTFS has no symlink
+# semantics and a venv is symlinks + shebangs. Run the scripts from the repo
+# root on either OS - forward slashes work in cmd.exe, PowerShell and bash.
+#
 # core (required)
-torch>=2.7            # 5090 needs the cu128 build: pip install torch --index-url https://download.pytorch.org/whl/cu128
+torch>=2.7            # RTX 5090 (sm120) needs a cu128 build:
+                      #   pip install torch --index-url https://download.pytorch.org/whl/cu128
+                      # Windows and Linux can run different torch versions and
+                      # still share checkpoints, but the attention kernel set
+                      # differs - see model.attn_backend in configs/.
 tokenizers>=0.20
 pyarrow>=16
 pyyaml>=6
@@ -10,6 +28,12 @@ tensorboard>=2.16     # training curves: tensorboard --logdir runs (trainer warn
 # optional: compressed jsonl support
 zstandard>=0.22
 
-# optional: 8-bit optimizer for configs/1.4b.yaml (Windows wheels exist; if it
+# optional: torch.compile (train.compile: true)
+# Linux: triton is installed as a torch dependency automatically.
+# Windows: pip install triton-windows   (the upstream triton wheels are Linux-only)
+
+# optional: 8-bit optimizer for configs/1.4b.yaml (works on both OS now; if it
 # fails to install, set opt8bit: false in the config and lower micro_bs)
 # bitsandbytes>=0.45
+
+# scripts/convert_qwen.py (Qwen3 import) needs nothing beyond the list above.

@@ -1,9 +1,9 @@
 r"""Sample text from a trained checkpoint (also: KV-cache selftest).
 
 Usage (from the repo root, cmd.exe):
-  python scripts\generate.py --config configs\debug.yaml
-  python scripts\generate.py --config configs\debug.yaml --prompt "The"
-  python scripts\generate.py --config configs\180m.yaml --name sweep1b --prompt "Once upon a time"
+  python scripts/generate.py --config configs/debug.yaml
+  python scripts/generate.py --config configs/debug.yaml --prompt "The"
+  python scripts/generate.py --config configs/180m.yaml --name sweep1b --prompt "Once upon a time"
 
 Checkpoint resolution: --ckpt <path> wins; --run N pins run <name>-N;
 otherwise the newest folder under ckpts/ that holds a checkpoint.

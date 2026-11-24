@@ -31,43 +31,144 @@ class RMSNorm(nn.Module):
         return (x.float() * inv).type_as(x) * self.weight
 
 
-def rope_cos_sin(total_len: int, head_dim: int, theta: float, device, dtype):
+def rope_cos_sin(total_len: int, head_dim: int, theta: float, device, dtype,
+                 style: str = "interleaved"):
     inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
     t = torch.arange(total_len, device=device).float()
     freqs = torch.outer(t, inv_freq)                 # [L, hd/2]
-    cos = freqs.cos().repeat_interleave(2, dim=-1)   # [L, hd]
-    sin = freqs.sin().repeat_interleave(2, dim=-1)
+    if style == "half":
+        # HuggingFace/Qwen layout: cos[c] == cos[c + hd/2], i.e. frequency c
+        # rotates the pair (c, c + hd/2) -- see _rotate_half_hf.
+        cos = torch.cat([freqs.cos()] * 2, dim=-1)   # [L, hd]
+        sin = torch.cat([freqs.sin()] * 2, dim=-1)
+    else:
+        # "interleaved": frequency c rotates the adjacent pair (2c, 2c+1).
+        cos = freqs.cos().repeat_interleave(2, dim=-1)   # [L, hd]
+        sin = freqs.sin().repeat_interleave(2, dim=-1)
     return cos.to(dtype), sin.to(dtype)
 
 
 def _rotate_half(x):
+    """Interleaved pairs: (x0,x1), (x2,x3), ..."""
     x1, x2 = x[..., ::2], x[..., 1::2]
     return torch.stack((-x2, x1), dim=-1).flatten(-2)
 
 
-def apply_rope(q, k, cos, sin):
-    q2 = q.float() * cos + _rotate_half(q.float()) * sin
-    k2 = k.float() * cos + _rotate_half(k.float()) * sin
+def _rotate_half_hf(x):
+    """HuggingFace halves: (x[c], x[c + hd/2]) -- what Qwen3/Llama weights
+    were trained with. Same math as _rotate_half under a permutation of the
+    head-dim axes, so the two are NOT interchangeable for a given checkpoint
+    (scripts/convert_qwen.py reorders q/k rows to convert between them)."""
+    h = x.shape[-1] // 2
+    x1, x2 = x[..., :h], x[..., h:]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+_ROTATORS = {"interleaved": _rotate_half, "half": _rotate_half_hf}
+
+
+def apply_rope(q, k, cos, sin, style: str = "interleaved"):
+    rot = _ROTATORS[style]
+    q2 = q.float() * cos + rot(q.float()) * sin
+    k2 = k.float() * cos + rot(k.float()) * sin
     return q2.type_as(q), k2.type_as(k)
+
+
+def _sdpa_supports_gqa() -> bool:
+    """Whether this torch build's SDPA accepts enable_gqa (2.5+). Probed once
+    at import on tiny CPU tensors. On its own this is not enough: the kernel
+    that ends up running must also implement GQA (see set_attn_backend)."""
+    try:
+        q = torch.zeros(2, 2, 1, 4)
+        F.scaled_dot_product_attention(q, q[:, :1], q[:, :1], enable_gqa=True)
+        return True
+    except TypeError:
+        return False
+
+
+_HAS_GQA = _sdpa_supports_gqa()
+
+
+def _backend_ids() -> dict:
+    from torch.nn.attention import SDPBackend
+    return {"cudnn": int(SDPBackend.CUDNN_ATTENTION),
+            "flash": int(SDPBackend.FLASH_ATTENTION),
+            "efficient": int(SDPBackend.EFFICIENT_ATTENTION),
+            "math": int(SDPBackend.MATH)}
+
+
+def set_attn_backend(name: str):
+    """Order SDPA's backends by preference; returns the order that took,
+    or None if this torch build refuses the hook (dispatch left untouched).
+
+    Why cuDNN-first is the default: SDPA's stock order is
+    [flash, efficient, math, cudnn]. sm120 (RTX 50xx) has no flash kernel, so
+    the cutlass "efficient" kernel wins - and it cannot do GQA without
+    materializing n_rep copies of K/V. Asking it for native GQA silently drops
+    to the reference "math" kernel: ~5x slower and ~16x the attention memory.
+    cuDNN's Blackwell kernel does native GQA and is measurably faster:
+      5090, bs4, per layer fwd+bwd:  2048  11.1 -> 9.8 ms
+                                     4096  28.4 -> 23.0 ms
+    i.e. ~12% (2048) and ~19% (4096) less wall time per training step.
+
+    Which backend actually wins is a property of the torch build, and the
+    Windows and Linux builds do not ship the same kernel set - so the choice
+    is model.attn_backend ("cudnn_first" | "flash_first" | "efficient_first"
+    | "default") rather than a hard-coded order. Set it by measuring tok/s on
+    your own machine; the trainer prints which one it got.
+
+    torch._C._set_sdp_priority_order is a private hook. Every failure path
+    returns None and leaves dispatch exactly as it was.
+    """
+    if not torch.cuda.is_available():
+        return None
+    try:
+        ids = _backend_ids()
+        head = {"cudnn_first": "cudnn", "flash_first": "flash",
+                "efficient_first": "efficient"}.get(name)
+        if head is None:
+            return None                      # "default": touch nothing
+        rest = [k for k in ("flash", "efficient", "cudnn", "math") if k != head]
+        torch._C._set_sdp_priority_order([ids[head]] + [ids[k] for k in rest])
+        order = [int(x) for x in torch._C._get_sdp_priority_order()]
+        return order if order and order[0] == ids[head] else None
+    except Exception:
+        return None
 
 
 class Attention(nn.Module):
     """GQA attention with optional append-style KV cache."""
 
     def __init__(self, d_model: int, n_heads: int, n_kv_heads: int,
-                 rope_theta: float, use_rope: bool = True):
+                 rope_theta: float, use_rope: bool = True,
+                 native_gqa: bool = False, head_dim: int = None,
+                 rope_style: str = "interleaved", qk_norm: bool = False):
         super().__init__()
         assert n_heads % n_kv_heads == 0
         self.n_heads, self.n_kv_heads = n_heads, n_kv_heads
-        self.head_dim = d_model // n_heads
+        # head_dim is NOT always d_model / n_heads: Qwen3-0.6B is d_model 1024
+        # with 16 heads and head_dim 128 (q_proj -> 2048). Default keeps the
+        # original square-shape behaviour for every existing config.
+        self.head_dim = int(head_dim) if head_dim else d_model // n_heads
+        self.rope_style = rope_style
         self.n_rep = n_heads // n_kv_heads
         self.rope_theta = rope_theta
         self.use_rope = use_rope
+        # Native GQA only pays off when the selected kernel implements it.
+        # With cutlass "efficient" SDPA falls back to the math kernel instead
+        # (~5x slower), so build_model() decides and passes it in.
+        self.native_gqa = native_gqa and self.n_rep > 1
         self.wq = nn.Linear(d_model, n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
         self.wv = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
         self.wo = nn.Linear(n_heads * self.head_dim, d_model, bias=False)
         nn.init.zeros_(self.wo.weight)  # residual-stream writer starts at zero
+        # Qwen3 normalizes each head's q and k (per-head RMSNorm over head_dim,
+        # weight of size head_dim) before RoPE. Off by default: every existing
+        # config trains without it, and the parameter names must not appear in
+        # a checkpoint that never had them.
+        self.q_norm = RMSNorm(self.head_dim) if qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim) if qk_norm else None
 
     def _split(self, x, n_heads):
         B, L, _ = x.shape
@@ -78,12 +179,16 @@ class Attention(nn.Module):
         k = self._split(self.wk(x), self.n_kv_heads)
         v = self._split(self.wv(x), self.n_kv_heads)
 
+        if self.q_norm is not None:      # Qwen3 QK-norm, before RoPE
+            q, k = self.q_norm(q), self.k_norm(k)
+
         if self.use_rope:
             cos, sin = rope_cos_sin(pos_offset + x.shape[1], self.head_dim,
-                                    self.rope_theta, x.device, q.dtype)
+                                    self.rope_theta, x.device, q.dtype,
+                                    self.rope_style)
             cos = cos[pos_offset:pos_offset + x.shape[1]]
             sin = sin[pos_offset:pos_offset + x.shape[1]]
-            q, k = apply_rope(q, k, cos, sin)
+            q, k = apply_rope(q, k, cos, sin, self.rope_style)
 
         if kv_cache is not None:
             if len(kv_cache) == 2:  # [k_hist, v_hist]
@@ -92,11 +197,13 @@ class Attention(nn.Module):
             kv_cache.clear()
             kv_cache.extend([k, v])
 
-        if self.n_rep > 1:  # GQA
+        if self.n_rep > 1 and not self.native_gqa:
+            # No GQA-capable kernel: expand K/V by hand (the pre-existing path).
             k = k.repeat_interleave(self.n_rep, dim=1)
             v = v.repeat_interleave(self.n_rep, dim=1)
         causal = (pos_offset == 0 and x.shape[1] > 1)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=causal)
+        y = F.scaled_dot_product_attention(
+            q, k, v, is_causal=causal, enable_gqa=self.native_gqa)
         y = y.transpose(1, 2).reshape(x.shape[0], x.shape[1], -1)
         return self.wo(y)
 
@@ -105,14 +212,17 @@ class Block(nn.Module):
     """x + attn(norm x); then x + ffn(norm x, stream=x) — the second half is the
     pluggable part (dense now, idea cluster later)."""
 
-    def __init__(self, m: ModelConfig, layer_idx: int = 0):
+    def __init__(self, m: ModelConfig, layer_idx: int = 0,
+                 native_gqa: bool = False):
         super().__init__()
         # Hybrid positional encoding: with nope_every=4, layers 3, 7, 11, ...
         # (0-indexed) skip RoPE -> 3 RoPE layers for every 1 noPE layer.
         self.use_rope = not (m.nope_every and (layer_idx + 1) % m.nope_every == 0)
         self.attn_norm = RMSNorm(m.d_model)
         self.attn = Attention(m.d_model, m.n_heads, m.n_kv_heads, m.rope_theta,
-                              use_rope=self.use_rope)
+                              use_rope=self.use_rope, native_gqa=native_gqa,
+                              head_dim=m.head_dim, rope_style=m.rope_style,
+                              qk_norm=m.qk_norm)
         self.ffn_norm = RMSNorm(m.d_model)
         self.ffn = build_ffn(m.ffn, m.d_model, m.seq_len, m.ffn_kwargs)
 
@@ -125,11 +235,12 @@ class Block(nn.Module):
 
 
 class SubstrateLM(nn.Module):
-    def __init__(self, m: ModelConfig):
+    def __init__(self, m: ModelConfig, native_gqa: bool = False):
         super().__init__()
         self.m = m
         self.tok_emb = nn.Embedding(m.vocab_size, m.d_model)
-        self.blocks = nn.ModuleList([Block(m, i) for i in range(m.n_layers)])
+        self.blocks = nn.ModuleList([Block(m, i, native_gqa=native_gqa)
+                                     for i in range(m.n_layers)])
         self.final_norm = RMSNorm(m.d_model)
         self.lm_head = nn.Linear(m.d_model, m.vocab_size, bias=False)
         if m.tie_embeddings:
@@ -206,7 +317,12 @@ def sample_token(logits_row, temperature, top_k, top_p):
 
 
 def build_model(m: ModelConfig) -> SubstrateLM:
-    return SubstrateLM(m)
+    # Pick the attention kernel once per process, from model.attn_backend.
+    # Native GQA is only worth asking for when the kernel that ends up running
+    # implements it (see set_attn_backend).
+    order = set_attn_backend(m.attn_backend)
+    cudnn_first = bool(order) and order[0] == _backend_ids()["cudnn"]
+    return SubstrateLM(m, native_gqa=_HAS_GQA and cudnn_first)
 
 
 def count_params(model: SubstrateLM) -> dict:

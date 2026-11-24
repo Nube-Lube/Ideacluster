@@ -27,9 +27,9 @@ exchange, because substrate/data.py:SFTPackDataset pairs msgs[0] with
 msgs[-1] and would otherwise join a question to a reply three turns later.
 The original turn count is kept in meta.turns.
 
-    venv\\Scripts\\python.exe scripts\\sft_convert.py
-    venv\\Scripts\\python.exe scripts\\sft_convert.py --dry-run
-    venv\\Scripts\\python.exe scripts\\sft_convert.py --name shp --emit-pref
+    python scripts/sft_convert.py
+    python scripts/sft_convert.py --dry-run
+    python scripts/sft_convert.py --name shp --emit-pref
 """
 from __future__ import annotations
 

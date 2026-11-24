@@ -1,10 +1,10 @@
 name: sub700m-anneal
 tokenizer: tokenizer-mix32k.json   # must match the base run's tokenizer
 # Decay phase of the 700m run. Start it from the base run's final checkpoint:
-#   python scripts\train.py --config configs\700m-anneal.yaml ^
-#       --init-from ckpts\sub700m-1\sub700m-1_step00090000.pt
-# (sub700m-1 = the run restarted on tokenizer-mix32k.json; sub700m-0 used the
-#  old tokenizer and is not compatible.)
+#   python scripts/train.py --config configs/700m-anneal.yaml \
+#       --init-from ckpts/sub700m-0/sub700m-0_step00090000.pt
+# (sub700m-0 = the run started fresh on tokenizer-mix32k.json; checkpoints from
+#  the old tokenizer.json are not compatible.)
 # --init-from loads weights only (strict shapes, fresh optimizer), so the model
 # block below must match configs/700m.yaml exactly except seq_len.
 model:
@@ -25,28 +25,31 @@ data:
   shuffle_buffer: 20000
   heldout_windows: 128
   # Natural Reasoning as masked chat: loss only on the assistant answer.
-  sft_chat_glob: ["data/sft/natural_reasoning.jsonl"]
+  # The anneal half only - the other half is pretraining text in the base
+  # run (scripts/prepare_sources.py natural-reasoning makes both).
+  sft_chat_glob: ["data/sft/natural_reasoning_anneal.jsonl"]
   sft_chat_share: 1.0
   sft_chat_len: 4096     # keeps every NR row (only ~0.1% exceed 4096 tokens)
 train:
   micro_bs: 4
   grad_accum: 8          # 32 rows/step; padded batches average ~1,319 tok
   # SFTPackDataset pads each batch to its longest row, so this is NOT
-  # micro_bs*grad_accum*4096. 34,400 steps x 32 rows ~= one full pass over
-  # the 1.11M NR rows: ~1.44B padded positions, ~1.03B real text tokens.
-  steps: 34400
+  # micro_bs*grad_accum*4096. 20,000 steps x 32 rows = 640k rows; the anneal
+  # half of NR is ~555k rows, so at chat_share 1.0 that is ~1.15 passes.
+  # (Composition still to be decided - the more concentrated data goes here.)
+  steps: 20000
   lr: 1.0e-3             # = the base run's plateau; decays from here
   lr_schedule: cosine    # this is the decay phase after the base plateau
   min_lr_pct: 0.0        # taper all the way to 0 by the final step
   # --init-from loads weights only, so Adam's moment estimates start empty;
   # a short 172-step ramp back up to 1e-3 rebuilds them before the decay.
-  warmup_pct: 0.005
+  warmup_pct: 0.0086
   weight_decay: 0.1
   bf16: true
   grad_ckpt: true
-  compile: false
-  eval_every: 1000
+  compile: true
+  eval_every: 2000
   log_every: 50
-  save_every: 1000
-  keep_last_k: 3
+  save_every: 2000
+  keep_last_k: 1
   seed: 1234

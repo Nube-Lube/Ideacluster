@@ -63,6 +63,11 @@ def main():
                     help="resume a checkpoint that predates mix recording, "
                          "adopting the current mix (recorded from here on). "
                          "Only if you know the run used this corpus.")
+    ap.add_argument("--change-mix", action="store_true",
+                    help="resume a run with a DIFFERENT data mix on purpose (the "
+                         "config's mix takes over from the checkpoint's step). "
+                         "Sources kept from the old mix continue from their "
+                         "recorded read positions; new sources start at the top.")
     ap.add_argument("--init-from", default=None,
                     help="start a fresh run from an existing checkpoint's "
                          "model weights (SFT: init from the pretrained run). "
@@ -78,6 +83,7 @@ def main():
 
     cfg = load_config(args.config)
     cfg.assume_mix = args.assume_mix
+    cfg.change_mix = args.change_mix
     if args.init_from:
         cfg.train.init_from = args.init_from
     if args.name:
@@ -109,7 +115,9 @@ def main():
     assert tok.vocab_size <= cfg.model.vocab_size, (
         f"tokenizer vocab {tok.vocab_size} > model vocab {cfg.model.vocab_size}; "
         f"raise model.vocab_size or retrain BPE smaller")
-    print(f"[train] tokenizer ok: {tok.vocab_size} ids (model vocab {cfg.model.vocab_size})")
+    print(f"[train] tokenizer ok: {tok.vocab_size} ids (model vocab "
+          f"{cfg.model.vocab_size}) | document terminator {tok.eos_token!r} "
+          f"(id {tok.eos_id})")
     set_seed(cfg.train.seed)
 
     # per-run folder: <name>-<n>; re-run auto-resumes the latest, --new starts
