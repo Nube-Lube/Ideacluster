@@ -284,19 +284,41 @@ class SubstrateLM(nn.Module):
 
     @torch.no_grad()
     def generate(self, ids, max_new_tokens: int, temperature=0.8, top_k=0,
-                 top_p=0.0, eos_id: Optional[int] = None):
-        """Sampling with per-layer KV cache. ids: [1, L] on model device."""
+                 top_p=0.0, eos_id: Optional[int] = None,
+                 repetition_penalty: float = 1.0):
+        """Sampling with per-layer KV cache. ids: [1, L] on model device.
+
+        repetition_penalty > 1 discourages every token already present in the
+        prompt or the generated text (CTRL / HF style: positive logits are
+        divided by it, negative ones multiplied). 1.0 = off."""
         kv = [[] for _ in self.blocks]
         logits = self.forward(ids, pos_offset=0, kv_caches=kv)
         L0 = ids.shape[1]
+        seen = None
+        if repetition_penalty and repetition_penalty != 1.0:
+            seen = torch.zeros(logits.size(-1), dtype=torch.bool, device=logits.device)
+            seen[ids.view(-1)] = True
         out = []
         for step in range(max_new_tokens):
-            nxt = sample_token(logits[:, -1], temperature, top_k, top_p)
+            row = logits[:, -1]
+            if seen is not None:
+                row = apply_repetition_penalty(row, seen, repetition_penalty)
+            nxt = sample_token(row, temperature, top_k, top_p)
             out.append(nxt)
+            if seen is not None:
+                seen[nxt.view(-1)] = True
             if eos_id is not None and nxt.item() == eos_id:
                 break
             logits = self.forward(nxt.view(1, 1), pos_offset=L0 + step, kv_caches=kv)
         return out
+
+
+def apply_repetition_penalty(logits_row, seen, penalty: float):
+    """logits_row: [1, V]; seen: [V] bool mask of tokens already in context."""
+    row = logits_row.float().clone()
+    sel = row[:, seen]
+    row[:, seen] = torch.where(sel > 0, sel / penalty, sel * penalty)
+    return row
 
 
 def sample_token(logits_row, temperature, top_k, top_p):

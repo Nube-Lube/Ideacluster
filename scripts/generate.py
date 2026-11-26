@@ -72,7 +72,8 @@ def run_generate(model, tok, cfg, prompt, args, device):
     t = encode_prompt(tok, cfg, prompt, device)
     out = model.generate(
         t, max_new_tokens=args.max_tokens, temperature=args.temperature,
-        top_k=args.top_k, top_p=args.top_p, eos_id=tok.eos_id)
+        top_k=args.top_k, top_p=args.top_p, eos_id=tok.eos_id,
+        repetition_penalty=args.repetition_penalty)
     gen_ids = torch.cat(out).view(-1).tolist() if out else []
     text = tok.decode(gen_ids) if gen_ids else ""
     print("-" * 64)
@@ -118,6 +119,9 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--top-k", type=int, default=50)
     ap.add_argument("--top-p", type=float, default=0.9)
+    ap.add_argument("--repetition-penalty", type=float, default=1.0,
+                    help="penalize tokens already in prompt/output "
+                         "(1.0 = off; 1.1-1.3 typical)")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--selftest", action="store_true",
                     help="run the KV-cache-vs-full-forward check and exit")
@@ -136,7 +140,8 @@ def main():
         sys.exit(0 if ok else 1)
 
     print(f"[gen] sampling: temp={args.temperature} top_k={args.top_k} "
-          f"top_p={args.top_p} max={args.max_tokens} tokens")
+          f"top_p={args.top_p} rep_penalty={args.repetition_penalty} "
+          f"max={args.max_tokens} tokens")
 
     if args.prompt is not None:
         run_generate(model, tok, cfg, args.prompt, args, info["device"])

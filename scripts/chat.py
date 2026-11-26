@@ -30,6 +30,8 @@ def main() -> int:
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--top-k", type=int, default=40)
     ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--repetition-penalty", type=float, default=1.0,
+                    help="penalize tokens already in prompt/reply (1.0 = off)")
     args = ap.parse_args()
 
     cfg, tok, model, info = load_run(args)
@@ -37,7 +39,7 @@ def main() -> int:
     print(f"[chat] {info['path']} (step {info['step']}, {device})  "
           f"template: User:/Assistant:, stop <eos>")
     print(f"[chat] /quit to exit | temp {args.temperature} top-k {args.top_k} "
-          f"top-p {args.top_p}")
+          f"top-p {args.top_p} rep-penalty {args.repetition_penalty}")
 
     while True:
         try:
@@ -58,7 +60,8 @@ def main() -> int:
             out = model.generate(t, max_new_tokens=args.max_new,
                                  temperature=args.temperature,
                                  top_k=args.top_k, top_p=args.top_p,
-                                 eos_id=tok.eos_id)
+                                 eos_id=tok.eos_id,
+                                 repetition_penalty=args.repetition_penalty)
         gen_ids = torch.cat(out).view(-1).tolist() if out else []
         text = tok.decode(gen_ids) if gen_ids else ""
         print(f"Bot> {text if text.strip() else '(predicted <eos> immediately)'}")
