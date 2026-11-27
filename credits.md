@@ -183,6 +183,17 @@ Total: ~813 MB.
 
 ---
 
+## 4b. SFT and agent-trace sources (midtraining / post-training)
+
+The ~45 sources in `data/sft/raw/` (downloaded by `scripts/download_sft.py`)
+are listed with their repos and licenses in `docs/sft-data.md`. Licenses to
+check before any release: Stack Exchange is CC-BY-SA-4.0 (attribution,
+share-alike); Nemotron-Cascade-2 and ToolScale use NVIDIA's own licenses;
+r0b0tlab, GLM-5.3 SWE-smith and Qwen4-Max-Agentic say "other"; Exgentic,
+ORIGENT and TeichAI DeepSeek-v4-Pro-Agent state no license.
+
+---
+
 ## 5. Downloads
 
 ```powershell

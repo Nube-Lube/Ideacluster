@@ -125,12 +125,34 @@ def test_render():
     check(I["<|think|>"] not in np.array(ids2)[l2 != -100]
           and int((l2 != -100).sum()) < int((lab != -100).sum()),
           "mask_think removes the reasoning span from the loss")
-    plain = fmt.render({"messages": [{"role": "user", "content": "x"},
-                                     {"role": "assistant", "content": "y"}]})[0]
+    plain, plab = fmt.render({"messages": [{"role": "user", "content": "x"},
+                                           {"role": "assistant", "content": "y"}]})
     check(I["<|think|>"] in plain and I["<|/think|>"] in plain,
           "an assistant turn without reasoning still gets a (empty) think block")
+    plearn = np.array(plain)[np.array(plab) != -100]
+    check(I["<|think|>"] not in plearn and I["<|/think|>"] not in plearn
+          and I["<|end|>"] in plearn,
+          "an empty think block is masked; the answer and <|end|> still train")
     check(fmt.render({"messages": [{"role": "user", "content": "x"}]}) is None,
           "a row with no assistant turn renders to None")
+    spec = {"type": "function", "function": {"name": "lookup", "description": "d",
+                                             "parameters": {"type": "object"}}}
+    tids, tlab = fmt.render({"tools": [spec], "messages": [
+        {"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]})
+    text = tok.tok.decode(tids, skip_special_tokens=False)
+    check(tids[0] == I["<|system|>"] and '"name":"lookup"' in text and "# Tools" in text,
+          "tools are listed in a system turn created for them")
+    check(all(l == -100 for l in tlab[:tids.index(I["<|user|>"])]),
+          "the tool list is context, not a target")
+    two = {"messages": [{"role": "user", "content": "a"},
+                        {"role": "assistant", "content": "b", "train": False},
+                        {"role": "user", "content": "c"},
+                        {"role": "assistant", "content": "d"}]}
+    t2, l2b = fmt.render(two)
+    check(int((np.array(l2b) == I["<|end|>"]).sum()) == 1,
+          "an assistant turn with train: false carries no loss; the next one does")
+    check(fmt.render({"messages": two["messages"][:2]}) is None,
+          "a row whose only assistant turn has train: false renders to None")
 
 
 # ------------------------------------------------------------------ [2]

@@ -57,6 +57,9 @@ ckpts/*
 # --- Datasets and generated corpora ---------------------------------------
 # data/ is ignored by contents, not wholesale, so the directory survives.
 # NOTE: data/raw/ currently holds ~4 GB of FineWeb-Edu parquet.
+# data/sft/raw/ holds ~50 GB of SFT / agent-trace sources from
+# scripts/download_sft.py (docs/sft-data.md); data/sft/mid/ and
+# data/sft/post/ hold their pruned, converted versions. All covered here.
 data/*
 !data/.gitkeep
 # Interrupted HuggingFace downloads land here (see README triage section).
