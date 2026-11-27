@@ -14,8 +14,10 @@ from .config import SubstrateConfig, config_stable_hash
 from .data import (PackedPretrainDataset, SFTPackDataset, build_heldout,
                    mix_sources, require_train_data, sft_collate, _iter_files)
 from .graceful import InterruptGuard
-from .model import build_model, count_params
-from .utils import lr_at, param_groups, set_seed, save_ckpt, latest_ckpt, load_ckpt, unwrap
+from .mixed import MixedStreamDataset, resolve_mixed_sources
+from .model import build_model, count_params, doc_attention_mask
+from .utils import (lr_at, param_groups, set_seed, save_ckpt, latest_ckpt, load_ckpt,
+                    unwrap, grow_vocab_state, grow_optimizer_state, sched_value)
 
 
 def build_optimizer(model, cfg):
@@ -56,7 +58,7 @@ def eval_heldout(model, heldout, device, amp):
     return loss, float(np.exp(loss))
 
 
-def lm_loss(model, ids, labels, amp: bool):
+def lm_loss(model, ids, labels, amp: bool, pos=None, attn_mask=None):
     """Forward + next-token CE as ONE function, so torch.compile can fuse the
     loss into the graph. Compiling only the model leaves the CE eager, which
     materializes a full fp32 copy of the [B, L, vocab] logits (~2 GB at
@@ -64,9 +66,13 @@ def lm_loss(model, ids, labels, amp: bool):
 
     labels: the ids themselves for pretraining, or SFT labels with -100 on
     masked (prompt/pad) positions. Shifted here: position t predicts t+1.
+    pos / attn_mask: document masking (mixed stream); None = plain causal.
     """
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
-        logits = model(ids)
+        if pos is None and attn_mask is None:
+            logits = model(ids)
+        else:
+            logits = model(ids, pos=pos, attn_mask=attn_mask)
     logits = logits[:, :-1].float()
     return torch.nn.functional.cross_entropy(
         logits.reshape(-1, logits.size(-1)), labels[:, 1:].reshape(-1),
@@ -98,9 +104,129 @@ def _tb_writer(cfg, quiet=False):
     return SummaryWriter(logdir)
 
 
+def _mix_spec(cfg) -> str:
+    """The mixed stream's whole data definition, as one comparable string."""
+    d = cfg.data
+    return json.dumps({"mix": d.mix, "sft_mix": d.sft_mix, "sft_share": d.sft_share,
+                       "doc_mask": d.doc_mask}, sort_keys=True)
+
+
+def _mixed_resume(cfg, model, opt, train_ds, last, cfg_hash, data_files,
+                  carried_state, ckpt_extra, quiet) -> int:
+    """Resume (same run) or continue (next stage, --continue-from) a mixed-
+    stream run. Returns the first step to train; fills ckpt_extra and
+    carried_state; points train_ds at the recorded data positions."""
+    spec = _mix_spec(cfg)
+    src, start_step = None, 0
+    if last:
+        src = load_ckpt(last, model, opt)
+        if src.get("cfg_hash") != cfg_hash:
+            print(f"[trainer] config changed since checkpoint ({last}); refusing. "
+                  f"A new stage belongs in a new run: --continue-from {last}")
+            raise SystemExit(1)
+        if src.get("data_mix_spec") != spec and not getattr(cfg, "change_mix", False):
+            print(f"[trainer] the data definition (mix / sft_mix / sft_share / "
+                  f"doc_mask) changed since {last}; refusing.\n"
+                  f"    checkpoint: {src.get('data_mix_spec')}\n"
+                  f"    config:     {spec}\n"
+                  f"  Pass --change-mix to switch on purpose, or start the next "
+                  f"stage as a new run with --continue-from.")
+            raise SystemExit(1)
+        start_step = int(src["step"]) + 1
+        if not quiet:
+            print(f"[trainer] resumed from {last} at step {start_step}")
+    elif cfg.train.continue_from:
+        path = cfg.train.continue_from
+        if not os.path.isfile(path):
+            print(f"[trainer] --continue-from found no file: {path}")
+            raise SystemExit(2)
+        src = torch.load(path, map_location="cpu", weights_only=False)
+        sd, grown = grow_vocab_state(src["model"], unwrap(model).state_dict())
+        unwrap(model).load_state_dict(sd, strict=True)
+        if src.get("opt"):
+            opt.load_state_dict(grow_optimizer_state(src["opt"], opt))
+            opt_note = "Adam state carried"
+        else:
+            opt_note = "checkpoint has no optimizer state - Adam starts EMPTY"
+        start_step = int(src["step"])
+        if not quiet:
+            print(f"[trainer] continue: {path} (step {start_step}) -> weights + "
+                  f"{opt_note}; global step continues at {start_step}")
+            if grown:
+                print(f"[trainer] continue: vocab grown {grown[0]} -> {grown[1]} rows "
+                      f"(new rows = mean of old rows, zero Adam state)")
+        ckpt_extra["continued_from"] = os.path.abspath(path)
+    elif cfg.train.init_from:
+        pl = torch.load(cfg.train.init_from, map_location="cpu", weights_only=False)
+        sd, grown = grow_vocab_state(pl["model"], unwrap(model).state_dict())
+        unwrap(model).load_state_dict(sd, strict=True)
+        if not quiet:
+            print(f"[trainer] init: weights from {cfg.train.init_from}; optimizer "
+                  f"and step start fresh" + (f"; vocab grown {grown[0]} -> {grown[1]}"
+                                             if grown else ""))
+
+    salts = {}
+    if src is not None:
+        ds_state = src.get("data_state") or {}
+        rec_files = src.get("data_files") or {}
+        salts = src.get("data_salts")
+        if salts is None and isinstance(src.get("data_mix"), dict):
+            salts = {n: i for i, n in enumerate(src["data_mix"])}   # oldest scheme
+        salts = dict(salts or {})
+        keep = {}
+        for n, rows in ds_state.items():
+            if n not in data_files:
+                carried_state[n] = rows          # not in this stage: carry forward
+            elif n in rec_files and rec_files[n] != data_files[n]:
+                if not quiet:
+                    print(f"[trainer] data: {n} has {data_files[n]} files now vs "
+                          f"{rec_files[n]} when recorded - restarting its read position")
+            else:
+                keep[n] = rows
+        train_ds.resume_state = keep
+        train_ds.load_sched_state(src.get("data_sched"))
+        if keep and not quiet:
+            print("[trainer] data: continuing read positions ("
+                  + ", ".join(f"{k} {v:,}" for k, v in keep.items()) + " rows)")
+    train_ds.salts = salts
+    # salts of carried sources travel with their positions
+    ckpt_extra["data_salts"] = {**{k: v for k, v in salts.items() if k in carried_state},
+                                **train_ds.data_salts()}
+    ckpt_extra["data_mix_spec"] = spec
+    ckpt_extra["data_mix"] = {k: round(v, 6) for k, v in
+                              train_ds.weights(start_step).items() if v > 0}
+    if not quiet:
+        print(f"[trainer] mixed stream at step {start_step}: "
+              f"{_fmt_mix(ckpt_extra['data_mix'])}")
+    return start_step
+
+
+def _log_mix(writer, train_ds, step):
+    """Scheduled vs actual SFT token share, and packing drops, to TensorBoard."""
+    sft = {s.name for s in train_ds.sft_sources}
+    tot = sum(train_ds.emitted.values())
+    if tot:
+        got = sum(v for k, v in train_ds.emitted.items() if k in sft) / tot
+        writer.add_scalar("data/sft_share_actual", got, step)
+    writer.add_scalar("data/sft_share_scheduled",
+                      sched_value(train_ds.sft_share, step) if sft else 0.0, step)
+    for k, st in train_ds.sft_stats().items():
+        writer.add_scalar(f"data/{k}/dropped_long", st["dropped_long"], step)
+
+
 def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
     # ---- preflight: fail in <1s with a readable report, before any GPU work
-    require_train_data(cfg.data)
+    mixed_mode = bool(cfg.data.sft_mix) or bool(cfg.data.doc_mask)
+    if mixed_mode:
+        if cfg.data.sft_chat_glob:
+            raise SystemExit("data.sft_chat_glob (the old SFT stream) and the mixed "
+                             "stream (sft_mix / doc_mask) are exclusive")
+        if cfg.data.num_workers != 0:
+            raise SystemExit("the mixed stream needs data.num_workers: 0 (its weights "
+                             "follow the global step, and resume is exact)")
+        doc_sources, sft_sources = resolve_mixed_sources(cfg.data)
+    else:
+        require_train_data(cfg.data)
     sft_mode = bool(cfg.data.sft_chat_glob)
     if sft_mode:
         chat_files = _iter_files(cfg.data.sft_chat_glob)
@@ -118,6 +244,7 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
 
     model = build_model(cfg.model).to(device)
     model.grad_ckpt = cfg.train.grad_ckpt and device == "cuda"
+    model.grad_ckpt_layers = cfg.train.grad_ckpt_layers
     # Compile the forward+loss function rather than the model: the loss is
     # fused into the graph, and `model` stays a plain module (clean
     # checkpoint keys, eager heldout eval).
@@ -131,7 +258,11 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
         print(json.dumps(count_params(model), indent=2))
         native_gqa = any(b.attn.native_gqa for b in model.blocks)
         mc = cfg.model
-        print(f"[trainer] device={device} amp={amp} grad_ckpt={model.grad_ckpt} "
+        n_ck = cfg.train.grad_ckpt_layers
+        ckpt_note = (f" (first {n_ck} of {mc.n_layers} blocks)"
+                     if model.grad_ckpt and n_ck > 0 else "")
+        print(f"[trainer] device={device} amp={amp} grad_ckpt={model.grad_ckpt}"
+              f"{ckpt_note} "
               f"attn={'cudnn+gqa' if native_gqa else 'sdpa-default'} "
               f"(attn_backend={mc.attn_backend})")
         print(f"[trainer] attention: head_dim="
@@ -140,14 +271,23 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
               f"nope_every={mc.nope_every}")
 
     opt = build_optimizer(model, cfg)
-    heldout = build_heldout(cfg.data.heldout_glob, tokenizer, cfg.model.seq_len,
+    heldout = build_heldout(cfg.data.heldout_glob, tokenizer,
+                            cfg.data.heldout_seq_len or cfg.model.seq_len,
                             cfg.data.text_key, cfg.data.heldout_windows)
     if heldout is not None and not quiet:
         print(f"[trainer] heldout: {tuple(heldout.shape)} windows")
     elif heldout is None and not quiet:
         print("[trainer] WARNING: heldout glob matched nothing - eval disabled")
 
-    if sft_mode:
+    if mixed_mode:
+        train_ds = MixedStreamDataset(
+            doc_sources, sft_sources, cfg.data.sft_share, tokenizer,
+            seq_len=cfg.model.seq_len, text_key=cfg.data.text_key,
+            shuffle_buffer=cfg.data.shuffle_buffer, seed=cfg.train.seed)
+        loader = torch.utils.data.DataLoader(
+            train_ds, batch_size=cfg.train.micro_bs, num_workers=0,
+            pin_memory=(device == "cuda"), drop_last=True)
+    elif sft_mode:
         doc_globs = list(cfg.data.train_glob)
         train_ds = SFTPackDataset(
             cfg.data.sft_chat_glob, doc_globs, tokenizer,
@@ -188,7 +328,9 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
     # What the data mix actually IS this session, recorded in the checkpoint so
     # a resume can't silently swap corpora. The config hash only covers the
     # model, so without this two runs of the same config are indistinguishable.
-    if sft_mode:
+    if mixed_mode:
+        want_mix = None      # set below, once the start step is known
+    elif sft_mode:
         want_mix = {"sft-chat": round(cfg.data.sft_chat_share, 6),
                     "sft-doc": round(1.0 - cfg.data.sft_chat_share, 6)}
     else:
@@ -199,12 +341,22 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
                   else list(cfg.data.train_glob)}
     # file count per source: a recorded read position only means something
     # while the source's file list is the one it was recorded against
-    data_files = ({} if sft_mode else
-                  {s.name: len(_iter_files(s.globs)) for s in sources})
+    if mixed_mode:
+        data_files = {s.name: len(_iter_files(s.globs))
+                      for s in doc_sources + sft_sources}
+    else:
+        data_files = ({} if sft_mode else
+                      {s.name: len(_iter_files(s.globs)) for s in sources})
     if data_files:
         ckpt_extra["data_files"] = data_files
     carried_state = {}   # positions of sources dropped from the mix, kept for later
-    if last is None and cfg.train.init_from:
+    if mixed_mode:
+        start_step = _mixed_resume(cfg, model, opt, train_ds, last, cfg_hash,
+                                   data_files, carried_state, ckpt_extra, quiet)
+    elif last is None and cfg.train.continue_from:
+        raise SystemExit("--continue-from needs the mixed stream (data.doc_mask "
+                         "or data.sft_mix): it carries data positions by source")
+    if last is None and cfg.train.init_from and not mixed_mode:
         if not os.path.isfile(cfg.train.init_from):
             print(f"[trainer] --init-from found no file: {cfg.train.init_from}")
             raise SystemExit(2)
@@ -213,7 +365,7 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
         if not quiet:
             print(f"[trainer] init: weights from {cfg.train.init_from} "
                   f"(source step {pl.get('step', '?')}); optimizer starts fresh")
-    if last:
+    if last and not mixed_mode:
         payload = load_ckpt(last, model, opt)
         if payload.get("cfg_hash") != cfg_hash:
             print(f"[trainer] config changed since checkpoint ({last}); refusing to mix. "
@@ -311,9 +463,13 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
         state = train_ds.data_state() if cfg.data.num_workers == 0 else None
         if state and carried_state:
             state = {**carried_state, **state}
+        if mixed_mode:
+            state = state or (dict(carried_state, **(train_ds.resume_state or {}))
+                              or None)
+            extra = {**extra, "data_sched": train_ds.sched_state()}
         return {**extra, "data_state": state} if state else extra
 
-    if not sft_mode:
+    if not sft_mode and not mixed_mode:
         ckpt_extra["data_salts"] = train_ds.data_salts()
 
     model.train()
@@ -338,6 +494,8 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
         for g in opt.param_groups:
             g["lr"] = lr
         opt.zero_grad(set_to_none=True)
+        if mixed_mode:
+            train_ds.step = step      # mix weights follow the global step
 
         # ---- accumulate micro-batches
         accum_loss = 0.0
@@ -347,6 +505,13 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
             except StopIteration:
                 it = iter(loader)
                 batch = next(it)
+            if mixed_mode:
+                b = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                mask = doc_attention_mask(b["seg"])
+                loss = loss_fn(model, b["ids"], b["labels"], amp, b["pos"], mask)
+                (loss / cfg.train.grad_accum).backward()
+                accum_loss += loss.detach()
+                continue
             if sft_mode:
                 b = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
                 xb, labels = b["ids"], b["labels"]
@@ -379,6 +544,8 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
                       f"{tps:8.0f} tok/s | elapsed {el / 60:5.1f}m", flush=True)
             if writer is not None:
                 writer.add_scalar("train/tokens_per_sec", tps, step + 1)
+                if mixed_mode:
+                    _log_mix(writer, train_ds, step + 1)
                 writer.flush()  # bound event loss if the run is interrupted
 
         if (step + 1) % cfg.train.eval_every == 0 or step + 1 == total_steps:

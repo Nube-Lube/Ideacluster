@@ -32,13 +32,31 @@ def set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
+def sched_value(spec, step: int) -> float:
+    """A number, or a schedule [[step, value], ...]: linear between points,
+    flat before the first and after the last."""
+    if not isinstance(spec, (list, tuple)):
+        return float(spec)
+    pts = [(int(s), float(v)) for s, v in spec]
+    if step <= pts[0][0]:
+        return pts[0][1]
+    for (s0, v0), (s1, v1) in zip(pts, pts[1:]):
+        if step <= s1:
+            return v0 + (v1 - v0) * (step - s0) / (s1 - s0)
+    return pts[-1][1]
+
+
 def lr_at(step: int, total_steps: int, cfg) -> float:
     """Linear warmup, then cosine decay or a constant plateau.
 
     train.lr_schedule:
       "cosine"   - decay to min_lr_pct * lr by the final step (default)
       "constant" - hold lr flat for every step after warmup
+    train.lr_points (when set) replaces all of that with an explicit
+    piecewise-linear schedule over the GLOBAL step.
     """
+    if getattr(cfg, "lr_points", None):
+        return sched_value(cfg.lr_points, step)
     warmup = max(1, int(cfg.warmup_pct * total_steps))
     if step < warmup:
         return cfg.lr * (step + 1) / warmup
@@ -163,6 +181,58 @@ def find_run_ckpt(out_dir: str, base: str, run=None):
         if ck:
             return ck
     return None
+
+
+_VOCAB_KEYS = ("tok_emb.weight", "lm_head.weight")
+
+
+def grow_vocab_state(model_sd: dict, target_sd: dict):
+    """Copy of `model_sd` whose vocab rows grow to the target's row count.
+
+    Only the embedding / LM head may differ, and only by growing: old rows
+    are copied, new rows start at the mean of the old ones (so a new token's
+    logit starts at the average logit rather than at a random spike). With
+    tied embeddings both keys hold the same tensor and grow identically.
+    Returns (state_dict, (old_rows, new_rows)) or (state_dict, None).
+    """
+    out = dict(model_sd)
+    grown = None
+    for k in _VOCAB_KEYS:
+        if k not in out or k not in target_sd:
+            continue
+        old, tgt = out[k], target_sd[k]
+        if old.shape == tgt.shape:
+            continue
+        if old.shape[1:] != tgt.shape[1:] or old.shape[0] > tgt.shape[0]:
+            raise ValueError(f"{k}: checkpoint {tuple(old.shape)} cannot grow into "
+                             f"{tuple(tgt.shape)} (only extra vocab rows are allowed)")
+        new = old.new_empty(tgt.shape)
+        new[: old.shape[0]] = old
+        new[old.shape[0]:] = old.float().mean(0).to(old.dtype)
+        out[k] = new
+        grown = (old.shape[0], tgt.shape[0])
+    return out, grown
+
+
+def grow_optimizer_state(opt_sd: dict, optimizer) -> dict:
+    """Adam state from a smaller-vocab checkpoint, padded to this optimizer's
+    parameter shapes: per-parameter tensors (exp_avg, exp_avg_sq) that are
+    short on dim 0 get zero rows. Every other shape must already match."""
+    params = [p for g in optimizer.param_groups for p in g["params"]]
+    state = {}
+    for idx, st in opt_sd["state"].items():
+        p = params[int(idx)]
+        st2 = {}
+        for name, t in st.items():
+            if torch.is_tensor(t) and t.dim() >= 1 and t.shape != p.shape:
+                if t.shape[1:] != p.shape[1:] or t.shape[0] > p.shape[0]:
+                    raise ValueError(f"optimizer state {name} of param {idx}: "
+                                     f"{tuple(t.shape)} vs param {tuple(p.shape)}")
+                pad = t.new_zeros((p.shape[0] - t.shape[0],) + tuple(t.shape[1:]))
+                t = torch.cat([t, pad], 0)
+            st2[name] = t
+        state[idx] = st2
+    return {"state": state, "param_groups": opt_sd["param_groups"]}
 
 
 def load_ckpt(path: str, model, optimizer=None):

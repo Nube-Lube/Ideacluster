@@ -1,0 +1,29 @@
+# Midtraining stage B, steps 71,500 -> 85,000 (docs/pipeline.md): context
+# 2k -> 8k and RoPE theta 10k -> 1M at its first step (set once here for the
+# final 32k context), arXiv upsampled 16 -> 8 over the first 1k steps so the
+# model sees real long-range text while it adapts. SFT share held at 40% to
+# 72,500, then the 60/40 -> 30/70 gradient; LR flat 1e-3 to 76,000, then
+# decaying. Short traces (up to 8k tokens).
+#
+#   python scripts/train.py --config configs/700m-mid-b.yaml \
+#       --continue-from ckpts/sub700m-mid-a-0/sub700m-mid-a-0_step00071500.pt
+extends: 700m-mid-base.yaml
+name: sub700m-mid-b
+model:
+  seq_len: 8192
+  rope_theta: 1000000.0
+data:
+  mix:
+    proof-pile-2-arxiv: [[71500, 16], [72500, 8]]
+  sft_mix:
+    sft-classical-short: [[70000, 85], [100000, 50]]
+    sft-agentic-short: [[70000, 15], [100000, 50]]
+train:
+  micro_bs: 1
+  grad_accum: 16         # 1 x 16 x 8192 = 131,072
+  steps: 85000
+  # Same tokens per micro-batch as stage A (8,192), and masked attention keeps
+  # memory linear in length, so this should fit without checkpointing.
+  # Unmeasured: if peak VRAM nears 32 GB (Windows spills instead of OOMing),
+  # set grad_ckpt: true.
+  grad_ckpt: false

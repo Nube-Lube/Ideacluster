@@ -1,0 +1,71 @@
+# Shared settings for every stage after pretraining (docs/pipeline.md).
+# Not run directly: each stage config `extends:` this file and sets its name,
+# context, batch shape, end step and SFT sources. Every schedule below is in
+# GLOBAL steps, so the stages chain without restating them:
+#
+#   python scripts/train.py --config configs/700m-mid-a.yaml \
+#       --continue-from ckpts/sub700m-0/sub700m-0_step00070000.pt
+#   python scripts/train.py --config configs/700m-mid-b.yaml \
+#       --continue-from ckpts/sub700m-mid-a-0/sub700m-mid-a-0_step00071500.pt
+#   ... (mid-c from mid-b's step 85000, post from mid-c's step 100000)
+#
+# --continue-from carries weights, Adam state, the global step and every
+# source's read position (pretraining sources keep their position, so no
+# document is read twice). The model block may differ from the parent only in
+# vocab_size (grows), seq_len and rope_theta.
+tokenizer: tokenizer-mix32k-ext.json   # mix32k + 64 special tokens (scripts/extend_vocab.py)
+model:
+  d_model: 1536
+  n_layers: 32
+  n_heads: 24            # head_dim 64
+  n_kv_heads: 8
+  seq_len: 2048          # stages override
+  vocab_size: 32832      # 32,768 + 64 special tokens (= 64 x 513)
+  rope_theta: 10000.0    # 1e6 from the 2k -> 8k step on (stages override)
+  ffn: dense
+  ffn_kwargs: { hidden: 3072 }
+  nope_every: 4          # 24 RoPE : 8 noPE, as in pretraining
+data:
+  train_glob: ["data/raw/**/*.parquet"]   # unused by the mixed stream (sources below)
+  heldout_glob: ["data/heldout/fineweb-edu/*.parquet"]
+  heldout_seq_len: 2048  # same windows as pretraining: one comparable curve
+  heldout_windows: 128
+  shuffle_buffer: 20000
+  doc_mask: true         # attend within a document; positions restart per doc
+  # Pretraining side (token shares within it; normalized per step).
+  mix:
+    fineweb-edu-2: 30
+    procedural-pile: 15
+    proof-pile-2-owm: 13
+    nemotron-scientific-coding: 10
+    wikipedia-en: 10
+    natural-reasoning-pt: 9
+    proof-pile-2-arxiv: 8
+    proof-pile-2-algstack: 5
+  # Share of real (non-pad) tokens from the SFT side: ramp 0 -> 40% over the
+  # first 1.5k steps (at 2k context), hold through the context extension,
+  # then the linear 60/40 -> 30/70 gradient to the end of midtraining.
+  sft_share: [[70000, 0.0], [71500, 0.40], [72500, 0.40], [100000, 0.70]]
+  # SFT side: classical vs agentic, 85/15 -> 50/50 across midtraining. Stages
+  # swap in the short-trace (2k, 8k) or long-trace (16k) sources.
+  sft_mix: {}
+train:
+  micro_bs: 4
+  grad_accum: 16         # every stage keeps 131,072 tokens per step
+  # 500-step re-warmup from 1e-4 at the 70k boundary, 1e-3 flat to 76k,
+  # linear to 1e-4 at 100k (end of midtraining), linear to 0 at 108k (end of
+  # post-training). RL afterwards uses its own optimizer.
+  lr_points: [[70000, 1.0e-4], [70500, 1.0e-3], [76000, 1.0e-3],
+              [100000, 1.0e-4], [108000, 0.0]]
+  lr: 1.0e-3             # only the optimizer's initial value; lr_points rules
+  weight_decay: 0.1
+  grad_clip: 1.0
+  bf16: true
+  grad_ckpt: false
+  opt8bit: false
+  compile: true
+  eval_every: 2000
+  log_every: 50
+  save_every: 2000
+  keep_last_k: 1         # copy each stage's final checkpoint aside if you want it kept
+  seed: 1234             # must stay 1234: source shuffle seeds derive from it

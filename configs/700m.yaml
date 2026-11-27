@@ -54,7 +54,11 @@ train:
   #   system RAM on Windows (no OOM error, ~300 tok/s). Keep other GPU apps closed.
   micro_bs: 4
   grad_accum: 16         # 4 x 16 x 2048 = 131,072 tok/step
-  steps: 90000           # 11.80B tokens, ~16.7 tok/param
+  steps: 70000           # 9.17B tokens; then midtraining (configs/700m-mid-*.yaml,
+                         # docs/pipeline.md). Was 90000 + anneal. A process
+                         # started before this edit still stops at 90000: pause
+                         # and resume once so it picks this up. Back up the
+                         # step-70000 checkpoint (keep_last_k: 1).
   lr: 1.0e-3
   lr_schedule: constant  # linear warmup, then flat; decay happens in the anneal
   min_lr_pct: 0.1        # only used when lr_schedule: cosine

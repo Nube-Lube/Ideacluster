@@ -72,6 +72,24 @@ class DataConfig:
     sft_chat_share: float = 0.7
     sft_chat_len: int = 512
 
+    # ---- mixed stream (midtraining / post-training; substrate/mixed.py)
+    # Any of these switches the trainer to MixedStreamDataset. Every weight
+    # below (and every value in `mix` in this mode) may be a number or a
+    # schedule [[global_step, value], ...], linear between the points and
+    # flat outside them.
+    # sft_mix: SFT sources (names from sources_file, jsonl conversations)
+    #   -> weight within the SFT side.
+    sft_mix: Dict[str, Any] = field(default_factory=dict)
+    # sft_share: share of TOKENS (non-pad) that come from the SFT side.
+    sft_share: Any = 0.0
+    # doc_mask: tokens attend only inside their own document / conversation,
+    # positions restart at 0 per document, and a document's first token is
+    # not a prediction target.
+    doc_mask: bool = False
+    # heldout windows length; 0 = model.seq_len. Pinning it (e.g. 2048) keeps
+    # heldout loss comparable across stages that change the context length.
+    heldout_seq_len: int = 0
+
 
 @dataclass
 class TrainConfig:
@@ -94,6 +112,9 @@ class TrainConfig:
     # memory / speed knobs
     bf16: bool = True               # autocast on CUDA (ignored on CPU -> fp32)
     grad_ckpt: bool = True
+    # with grad_ckpt: recompute only the first N blocks (0 = all of them).
+    # Trades memory for speed in between "all" and "none" (docs/optimizations.md).
+    grad_ckpt_layers: int = 0
     opt8bit: bool = False           # bitsandbytes AdamW8bit (recommended >= ~1B params on 32GB)
     fused_adam: bool = True         # torch fused AdamW on CUDA
     compile: bool = False           # torch.compile (off by default; try on 5090)
@@ -114,6 +135,14 @@ class TrainConfig:
 
     # --init-from <ckpt>: load model WEIGHTS only into a fresh run (SFT start)
     init_from: Optional[str] = None
+    # --continue-from <ckpt>: start a fresh run as the NEXT STAGE of that
+    # checkpoint's run: weights + Adam state + global step + data read
+    # positions carry over. The vocab may grow (new rows: mean of the old
+    # rows, zero Adam state); seq_len and rope_theta may change.
+    continue_from: Optional[str] = None
+    # lr_points: [[global_step, lr], ...], linear between points, flat
+    # outside. Overrides lr / lr_schedule / warmup_pct when set.
+    lr_points: List[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -153,10 +182,40 @@ def _build(dc: type, d: Dict[str, Any]):
     return dc(**clean)
 
 
-def load_config(path: str) -> SubstrateConfig:
+def _merge(base: Dict[str, Any], over: Dict[str, Any]) -> Dict[str, Any]:
+    """Deep-merge `over` into a copy of `base`. Dicts merge key by key;
+    anything else (lists, scalars) in `over` replaces the base value."""
+    out = dict(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _load_raw(path: str, _seen=()) -> Dict[str, Any]:
+    """YAML with optional `extends: <path>` (relative to this file's folder,
+    or to the project root), so stage configs can share one base."""
+    import os
     import yaml
     with open(path, "r") as f:
         raw = yaml.safe_load(f) or {}
+    parent = raw.pop("extends", None)
+    if not parent:
+        return raw
+    cands = [os.path.join(os.path.dirname(path), parent), parent]
+    ppath = next((c for c in cands if os.path.isfile(c)), None)
+    if ppath is None:
+        raise FileNotFoundError(f"{path}: extends {parent!r} not found")
+    key = os.path.abspath(ppath)
+    if key in _seen:
+        raise ValueError(f"{path}: extends cycle through {ppath}")
+    return _merge(_load_raw(ppath, _seen + (key,)), raw)
+
+
+def load_config(path: str) -> SubstrateConfig:
+    raw = _load_raw(path)
     cfg = SubstrateConfig(
         name=raw.get("name", "run"),
         tokenizer=raw.get("tokenizer", "tokenizer.json"),
@@ -173,6 +232,9 @@ def _validate(cfg: SubstrateConfig) -> None:
     d = cfg.data
     assert m.d_model % m.n_heads == 0, "d_model must divide n_heads"
     assert m.n_heads % m.n_kv_heads == 0, "n_heads must divide into n_kv_heads groups (GQA)"
+    assert 0 <= t.grad_ckpt_layers <= m.n_layers, (
+        f"train.grad_ckpt_layers must be 0 (all) .. n_layers ({m.n_layers}), "
+        f"got {t.grad_ckpt_layers}")
     assert m.seq_len >= 64
     assert m.nope_every >= 0, "model.nope_every must be >= 0"
     assert m.head_dim >= 0, "model.head_dim must be >= 0 (0 = d_model // n_heads)"
@@ -193,8 +255,42 @@ def _validate(cfg: SubstrateConfig) -> None:
     # that the names actually exist is checked by require_train_data (the
     # preflight) so config.py stays free of the sources-file dependency.
     for name, w in (d.mix or {}).items():
-        if w <= 0:
+        if isinstance(w, (list, tuple)):
+            _check_points(f"data.mix[{name!r}]", w, lo=0.0)
+        elif w <= 0:
             raise ValueError(f"data.mix[{name!r}] must be > 0, got {w}")
+    for name, w in (d.sft_mix or {}).items():
+        if isinstance(w, (list, tuple)):
+            _check_points(f"data.sft_mix[{name!r}]", w, lo=0.0)
+        elif w < 0:
+            raise ValueError(f"data.sft_mix[{name!r}] must be >= 0, got {w}")
+    if isinstance(d.sft_share, (list, tuple)):
+        _check_points("data.sft_share", d.sft_share, lo=0.0, hi=1.0)
+    elif not 0.0 <= float(d.sft_share) <= 1.0:
+        raise ValueError(f"data.sft_share must be in [0, 1], got {d.sft_share}")
+    if d.sft_mix and not d.doc_mask:
+        raise ValueError("data.sft_mix needs data.doc_mask: true (packed "
+                         "conversations must not attend to each other)")
+    if t.lr_points:
+        _check_points("train.lr_points", t.lr_points, lo=0.0)
+    if t.init_from and t.continue_from:
+        raise ValueError("set train.init_from or train.continue_from, not both")
+
+
+def _check_points(what: str, pts, lo=None, hi=None) -> None:
+    """A schedule is [[step, value], ...] with strictly increasing steps."""
+    if not pts:
+        raise ValueError(f"{what}: empty schedule")
+    last = None
+    for p in pts:
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            raise ValueError(f"{what}: each point must be [step, value], got {p!r}")
+        s, v = int(p[0]), float(p[1])
+        if last is not None and s <= last:
+            raise ValueError(f"{what}: steps must increase ({last} then {s})")
+        if (lo is not None and v < lo) or (hi is not None and v > hi):
+            raise ValueError(f"{what}: value {v} at step {s} out of range")
+        last = s
 
 
 def config_stable_hash(cfg: SubstrateConfig) -> str:

@@ -90,3 +90,36 @@ sources:
   nemotron-scientific-coding:
     description: NVIDIA Nemotron Scientific Coding, already a text parquet
     globs: ["data/raw/nemotron-scientific-coding/*.parquet"]
+  # ---- SFT sources (midtraining / post-training; docs/pipeline.md)
+  # jsonl rows {"messages": [{role, content, thinking?, tool_calls?}, ...],
+  # "mask_think"?: bool}, rendered by substrate/chat_format.py. A conversation
+  # longer than the stage's seq_len is dropped (and counted), so "short" sets
+  # only need to fit 2k-8k and "long" sets 16k. Human work and LLM traces can
+  # share a folder; the ~15/85 split is set by what goes into it.
+  sft-classical-short:
+    description: >-
+      Reasoning traces with short thinking (Q&A, explanation, math, science;
+      ~15% human-written, ~85% from concise frontier models), for the 2k and
+      8k stages
+    globs: ["data/sft/mid/classical-short/*.jsonl"]
+
+  sft-agentic-short:
+    description: >-
+      Agent trajectories (tool calls, search, games, customer assistance,
+      robotics/planning) from models released from ~April 2026 on, short
+      thinking, re-rendered into the substrate tool format; 2k and 8k stages
+    globs: ["data/sft/mid/agentic-short/*.jsonl"]
+
+  sft-classical-long:
+    description: Reasoning traces with long thinking (up to 16k tokens), stage C
+    globs: ["data/sft/mid/classical-long/*.jsonl"]
+
+  sft-agentic-long:
+    description: Agent trajectories with long thinking / long loops (up to 16k), stage C
+    globs: ["data/sft/mid/agentic-long/*.jsonl"]
+
+  sft-post:
+    description: >-
+      Post-training conversations: multi-turn chat, tool and search use, long
+      agentic loops up to 32k tokens
+    globs: ["data/sft/post/*.jsonl"]

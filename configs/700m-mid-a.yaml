@@ -1,0 +1,22 @@
+# Midtraining stage A, steps 70,000 -> 71,500 (docs/pipeline.md): the format
+# ramp at the pretraining context. New this stage: 64 special tokens,
+# document masking, SFT share 0 -> 40% (short traces only: a conversation
+# longer than 2,048 tokens is dropped and counted in TensorBoard
+# data/<source>/dropped_long), LR re-warmup 1e-4 -> 1e-3 over 500 steps.
+# Unchanged: context 2k, RoPE theta 10k, Adam state (carried).
+#
+#   python scripts/train.py --config configs/700m-mid-a.yaml \
+#       --continue-from ckpts/sub700m-0/sub700m-0_step00070000.pt
+extends: 700m-mid-base.yaml
+name: sub700m-mid-a
+model:
+  seq_len: 2048
+  rope_theta: 10000.0
+data:
+  sft_mix:
+    sft-classical-short: [[70000, 85], [100000, 50]]
+    sft-agentic-short: [[70000, 15], [100000, 50]]
+train:
+  micro_bs: 4
+  grad_accum: 16         # 4 x 16 x 2048 = 131,072
+  steps: 71500

@@ -1,0 +1,27 @@
+# Midtraining stage C, steps 85,000 -> 100,000 (docs/pipeline.md): context
+# 8k -> 16k, short-thinking traces -> long-thinking traces. LR line and SFT
+# gradient continue (LR ~6.6e-4 -> 1e-4, SFT ~54% -> 70%).
+#
+#   python scripts/train.py --config configs/700m-mid-c.yaml \
+#       --continue-from ckpts/sub700m-mid-b-0/sub700m-mid-b-0_step00085000.pt
+extends: 700m-mid-base.yaml
+name: sub700m-mid-c
+model:
+  seq_len: 16384
+  rope_theta: 1000000.0
+data:
+  sft_mix:
+    sft-classical-long: [[70000, 85], [100000, 50]]
+    sft-agentic-long: [[70000, 15], [100000, 50]]
+train:
+  micro_bs: 1
+  grad_accum: 8          # 1 x 8 x 16384 = 131,072
+  steps: 100000
+  grad_ckpt: true
+  grad_ckpt_layers: 12   # recompute the first 12 of 32 blocks. Measured (705M,
+                         # flex doc mask, random weights), tok/s | peak GiB:
+                         #   all 32   16.5k | 14.9     first 16  21.4k | 24.4
+                         #   first 20 19.9k | 22.2     first 12  23.0k | 26.6 <- this
+                         #   none     OOM (>30.2)      first 8   25.0k | 28.9
+                         # 16k-long documents: 13.9k (was 10.8k with all 32).
+                         # If Windows spills to system RAM (tok/s collapses), use 16.

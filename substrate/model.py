@@ -67,6 +67,56 @@ def _rotate_half_hf(x):
 _ROTATORS = {"interleaved": _rotate_half, "half": _rotate_half_hf}
 
 
+def rope_for_positions(pos, head_dim: int, theta: float, dtype,
+                       style: str = "interleaved"):
+    """cos/sin for explicit per-token positions pos [B, L] -> [B, 1, L, hd]
+    (broadcasts over heads). Used with document masking, where positions
+    restart at 0 for every document in a packed window."""
+    # positions restart inside a window, so they are always < its length; a
+    # static table size keeps torch.compile free of data-dependent shapes
+    cos, sin = rope_cos_sin(pos.shape[-1], head_dim, theta, pos.device, dtype, style)
+    return cos[pos].unsqueeze(1), sin[pos].unsqueeze(1)
+
+
+def doc_attention_mask(seg, dense: bool = None):
+    """Causal attention restricted to equal segment ids. seg: [B, L] long.
+
+    Returns a FlexAttention BlockMask on CUDA (O(L) memory, skips whole
+    blocks of cross-document attention) or a dense bool mask [B, 1, L, L] for
+    plain SDPA (CPU / tests). Build it ONCE per batch and pass it to the model;
+    every layer shares it.
+    """
+    if dense is None:
+        dense = seg.device.type != "cuda"
+    if dense:
+        L = seg.shape[1]
+        causal = torch.ones(L, L, dtype=torch.bool, device=seg.device).tril()
+        return ((seg[:, :, None] == seg[:, None, :]) & causal).unsqueeze(1)
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        return (seg[b, q_idx] == seg[b, kv_idx]) & (q_idx >= kv_idx)
+
+    B, L = seg.shape
+    # compiled on CUDA: never materializes the L x L mask (1G entries at 32k)
+    return create_block_mask(mask_mod, B, None, L, L, device=seg.device,
+                             _compile=seg.device.type == "cuda")
+
+
+_FLEX = None
+
+
+def _flex_attention(q, k, v, block_mask, enable_gqa):
+    """flex_attention compiled once per process (eager flex is a slow
+    reference implementation)."""
+    global _FLEX
+    if _FLEX is None:
+        from torch.nn.attention.flex_attention import flex_attention
+        _FLEX = (torch.compile(flex_attention, dynamic=False)
+                 if q.device.type == "cuda" else flex_attention)
+    return _FLEX(q, k, v, block_mask=block_mask, enable_gqa=enable_gqa)
+
+
 def apply_rope(q, k, cos, sin, style: str = "interleaved"):
     rot = _ROTATORS[style]
     q2 = q.float() * cos + rot(q.float()) * sin
@@ -174,7 +224,8 @@ class Attention(nn.Module):
         B, L, _ = x.shape
         return x.view(B, L, n_heads, self.head_dim).transpose(1, 2)
 
-    def forward(self, x, pos_offset: int = 0, kv_cache: Optional[list] = None):
+    def forward(self, x, pos_offset: int = 0, kv_cache: Optional[list] = None,
+                pos=None, attn_mask=None):
         q = self._split(self.wq(x), self.n_heads)
         k = self._split(self.wk(x), self.n_kv_heads)
         v = self._split(self.wv(x), self.n_kv_heads)
@@ -182,13 +233,29 @@ class Attention(nn.Module):
         if self.q_norm is not None:      # Qwen3 QK-norm, before RoPE
             q, k = self.q_norm(q), self.k_norm(k)
 
-        if self.use_rope:
+        if self.use_rope and pos is not None:
+            cos, sin = rope_for_positions(pos, self.head_dim, self.rope_theta,
+                                          q.dtype, self.rope_style)
+            q, k = apply_rope(q, k, cos, sin, self.rope_style)
+        elif self.use_rope:
             cos, sin = rope_cos_sin(pos_offset + x.shape[1], self.head_dim,
                                     self.rope_theta, x.device, q.dtype,
                                     self.rope_style)
             cos = cos[pos_offset:pos_offset + x.shape[1]]
             sin = sin[pos_offset:pos_offset + x.shape[1]]
             q, k = apply_rope(q, k, cos, sin, self.rope_style)
+
+        if attn_mask is not None:
+            # document-masked training (no KV cache on this path)
+            if isinstance(attn_mask, torch.Tensor):
+                if self.n_rep > 1:
+                    k = k.repeat_interleave(self.n_rep, dim=1)
+                    v = v.repeat_interleave(self.n_rep, dim=1)
+                y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+            else:
+                y = _flex_attention(q, k, v, attn_mask, self.n_rep > 1)
+            y = y.transpose(1, 2).reshape(x.shape[0], x.shape[1], -1)
+            return self.wo(y)
 
         if kv_cache is not None:
             if len(kv_cache) == 2:  # [k_hist, v_hist]
@@ -226,8 +293,10 @@ class Block(nn.Module):
         self.ffn_norm = RMSNorm(m.d_model)
         self.ffn = build_ffn(m.ffn, m.d_model, m.seq_len, m.ffn_kwargs)
 
-    def forward(self, h, pos_offset=0, kv_cache=None, return_stats=False):
-        h = h + self.attn(self.attn_norm(h), pos_offset, kv_cache)
+    def forward(self, h, pos_offset=0, kv_cache=None, return_stats=False,
+                pos=None, attn_mask=None):
+        h = h + self.attn(self.attn_norm(h), pos_offset, kv_cache,
+                          pos=pos, attn_mask=attn_mask)
         if return_stats:
             delta, stats = self.ffn(self.ffn_norm(h), h, return_stats=True)
             return h + delta, stats
@@ -246,6 +315,7 @@ class SubstrateLM(nn.Module):
         if m.tie_embeddings:
             self.lm_head.weight = self.tok_emb.weight
         self.grad_ckpt = False
+        self.grad_ckpt_layers = 0      # 0 = checkpoint every block
         self._init_weights()
 
     def _init_weights(self):
@@ -263,14 +333,29 @@ class SubstrateLM(nn.Module):
         if self.m.tie_embeddings:  # re-tie after loop above (same tensor by ref)
             self.lm_head.weight = self.tok_emb.weight
 
-    def forward(self, ids, pos_offset=0, kv_caches=None):
+    def _ckpt(self, i: int) -> bool:
+        n = self.grad_ckpt_layers
+        return self.grad_ckpt and self.training and (n <= 0 or i < n)
+
+    def forward(self, ids, pos_offset=0, kv_caches=None, pos=None, attn_mask=None):
+        """pos [B, L] / attn_mask (see doc_attention_mask): document-masked
+        training. Both None = the original packed-causal path, unchanged."""
         h = self.tok_emb(ids)
+        if pos is None and attn_mask is None:
+            for i, blk in enumerate(self.blocks):
+                cache = kv_caches[i] if kv_caches is not None else None
+                if self._ckpt(i):
+                    h = checkpoint(blk, h, pos_offset, cache, use_reentrant=False)
+                else:
+                    h = blk(h, pos_offset, cache)
+            return self.lm_head(self.final_norm(h))
+        assert kv_caches is None, "document masking is a training path (no KV cache)"
         for i, blk in enumerate(self.blocks):
-            cache = kv_caches[i] if kv_caches is not None else None
-            if self.grad_ckpt and self.training:
-                h = checkpoint(blk, h, pos_offset, cache, use_reentrant=False)
+            if self._ckpt(i):
+                h = checkpoint(blk, h, 0, None, False, pos, attn_mask,
+                               use_reentrant=False)
             else:
-                h = blk(h, pos_offset, cache)
+                h = blk(h, 0, None, False, pos, attn_mask)
         return self.lm_head(self.final_norm(h))
 
     def forward_with_stats(self, ids, pos_offset=0):

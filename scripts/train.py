@@ -72,7 +72,16 @@ def main():
                     help="start a fresh run from an existing checkpoint's "
                          "model weights (SFT: init from the pretrained run). "
                          "Ignored if the run dir already has checkpoints.")
+    ap.add_argument("--continue-from", default=None,
+                    help="start this config as the NEXT STAGE of a checkpoint's "
+                         "run: weights, Adam state, global step and data read "
+                         "positions carry over (the vocab may grow; seq_len and "
+                         "rope_theta may change). Needs the mixed stream "
+                         "(data.doc_mask / data.sft_mix). Ignored if the run dir "
+                         "already has checkpoints.")
     args = ap.parse_args()
+    if args.init_from and args.continue_from:
+        raise SystemExit("--init-from and --continue-from are exclusive")
 
     if args.list_runs:
         raise SystemExit(list_runs_cmd(args.config))
@@ -86,6 +95,8 @@ def main():
     cfg.change_mix = args.change_mix
     if args.init_from:
         cfg.train.init_from = args.init_from
+    if args.continue_from:
+        cfg.train.continue_from = args.continue_from
     if args.name:
         cfg.name = args.name
     if args.steps:

@@ -37,3 +37,6 @@ zstandard>=0.22
 # bitsandbytes>=0.45
 
 # scripts/convert_qwen.py (Qwen3 import) needs nothing beyond the list above.
+
+# optional: benchmarks (scripts/bench.py; task data downloads from the HF hub)
+lm-eval>=0.4.13
