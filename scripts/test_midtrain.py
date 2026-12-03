@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shutil
@@ -304,7 +305,7 @@ def test_stream(tmp):
     check(learn > 0, "SFT windows carry loss on assistant tokens")
     # continuing a source at a recorded row reproduces the pretraining order
     ref = _SourceStream(docs[0], tok, 256, "text", 50, seed=ds._seed("d1"), start_rows=120)
-    got_doc = next(iter(ref._shuffled()))
+    got_doc = next(iter(ref._shuffled()))[1]
     ds3 = MixedStreamDataset([docs[0]], [], 0.0, tok, seq_len=256, shuffle_buffer=50, seed=7)
     ds3.resume_state = {"d1": 120}
     it3 = iter(ds3)
@@ -313,6 +314,57 @@ def test_stream(tmp):
     check(list(w3["ids"][:16].numpy()) == list(want),
           "a source resumed at row 120 continues with the same document as the "
           "pretraining stream would")
+
+    # exact resume: rows sitting in a shuffle / packing buffer at the
+    # checkpoint are replayed, so a stop-and-resume neither skips nor repeats
+    from substrate.mixed import _SFTWindows
+    trained = []
+    orig_emit = _SFTWindows._emit
+
+    def rec_emit(self, *a):
+        trained.extend(self._win_ords)
+        return orig_emit(self, *a)
+    _SFTWindows._emit = rec_emit
+    try:
+        def run(n, state=None, pend=None):
+            d = MixedStreamDataset([], sft, 1.0, tok, seq_len=256, sft_shuffle_buffer=20, seed=7)
+            d.resume_state, d.resume_pending = state, pend
+            i = iter(d)
+            for _ in range(n):
+                next(i)
+            return d
+        trained.clear()
+        a = run(15)
+        first = list(trained)
+        st, pend = a.data_state(), a.data_pending()
+        trained.clear()
+        b = run(25, st, pend)
+        second = list(trained)
+        check(len(pend["s1"]) > 0 and len(set(first) & set(second)) == 0,
+              f"resume repeats no conversation ({len(pend['s1'])} were buffered at the stop)")
+        long_ords = {o for o in range(1, st["s1"] + 1) if (o - 1) % 10 == 0}   # long_every=10: dropped
+        still = set(b.data_pending()["s1"])     # replayed, still buffered in run b
+        missing = set(range(1, st["s1"] + 1)) - set(first) - set(second) - long_ords - still
+        check(not missing, f"and skips none: every row read before the stop is trained "
+                           f"(missing {sorted(missing)[:5]})")
+    finally:
+        _SFTWindows._emit = orig_emit
+    # document sources: buffered docs replayed too
+    a = _SourceStream(docs[0], tok, 256, "text", 50, seed=3)
+    ga = a._shuffled()
+    got_a = [next(ga)[0] for _ in range(100)]
+    b = _SourceStream(docs[0], tok, 256, "text", 50, seed=3, start_rows=a.rows_read,
+                      replay=a.pending())
+    got_b = [o for o, _ in itertools.islice(b._shuffled(), 200)]
+    rep_ab = set(got_a) & set(got_b)
+    miss = set(range(1, a.rows_read + 1)) - set(got_a) - set(got_b) - set(b.pending())
+    check(not rep_ab and not miss,
+          f"document stream: buffered docs replayed, none repeated "
+          f"(repeated {sorted(rep_ab)[:5]}, missing {sorted(miss)[:5]})")
+    c = _SourceStream(docs[0], tok, 256, "text", 10_000, seed=3, buffer_tokens=2_000)
+    gc = c._shuffled()
+    next(gc)
+    check(len(c._buf) < 400, f"token cap limits the buffer ({len(c._buf)} docs, not 10,000)")
 
 
 # ------------------------------------------------------------------ [6]

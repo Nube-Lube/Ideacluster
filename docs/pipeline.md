@@ -20,7 +20,7 @@ each decision. Agreed on 2026-11-26. One step is always 131,072 tokens.
 |---|---|---|---|---|---|---|
 | 0 – 1.8k | pretraining warmup | 0.24B | 0 → 1e-3 | 100 / 0 | 2k | 10k |
 | 1.8k – 70k | pretraining | 8.94B | 1e-3 flat | 100 / 0 | 2k | 10k |
-| 70.0k – 71.5k | midtraining: format ramp | 0.20B | 1e-4 → 1e-3 over 500 steps, then flat | 100/0 → 60/40 | 2k | 10k |
+| 70.0k – 71.5k | midtraining: format ramp (classical SFT only) | 0.20B | 1e-4 → 1e-3 over 500 steps, then flat | 100/0 → 60/40 | 2k | 10k |
 | 71.5k – 72.5k | midtraining: context extension | 0.13B | 1e-3 | 60 / 40 (held) | 2k → 8k | 1M |
 | 72.5k – 76k | midtraining: plateau | 0.46B | 1e-3 | 60/40 → 56/44 | 8k | 1M |
 | 76k – 85k | midtraining: decay, short thinking | 1.18B | 1e-3 → 6.6e-4 | 56/44 → 46/54 | 8k | 1M |
@@ -86,8 +86,20 @@ ProofWriter 1, OWM 6, arXiv 3, AlgStack 4, SciCoding 6.
 
 Dropped from pretraining: Cosmopedia (overlaps FineWeb and Wikipedia; no
 agentic content), QASC corpus (plain science facts, not useful for agentic
-work), original FineWeb-Edu files, ProofWriter. No source passes one epoch
-over the whole run (Natural Reasoning ends at about 0.98, the rest below 0.5).
+work), original FineWeb-Edu files, ProofWriter.
+
+Epochs per source over the whole plan (review of 2026-11-28, measured on
+the full files): natural-reasoning-pt 1.65, fineweb-edu-2 1.34,
+wikipedia-en 1.19, proofwriter 1.14 (1.83 counting rows read), the rest
+below 1. An earlier estimate of "no source passes one epoch" came from
+`mix_data.py` sampling the head of the first file, which undercounts the two
+biggest sources by 1.5–1.9×. Up to about 4 epochs is harmless, so nothing is
+capped; TensorBoard logs `data/<source>/epochs` for every source of the mixed
+stream. Until 2026-11-28 every resume also skipped the documents in each
+source's shuffle buffer (20,000 docs; for arXiv about 350M tokens per
+resume), which is why rows read run ahead of tokens trained. Checkpoints now
+store those rows' positions and a resume replays them
+(`docs/optimizations.md`, "Exact resume").
 
 ### Midtraining: the SFT part
 - **Sources:** about 15% high-quality human work, 85% chains of thought from
@@ -224,9 +236,11 @@ Before step 70k:
    passed 2026-11-26; everything else is covered on CPU by
    `python scripts/test_midtrain.py`). Throughput, memory and time per stage
    are in `docs/optimizations.md`.
-5. Put SFT data in `data/sft/mid/classical-short/` and
-   `data/sft/mid/agentic-short/` (jsonl rows, format in
-   `substrate/chat_format.py`; sources in `configs/sources.yaml`).
+5. Write the SFT data with `scripts/sftprep/stage3.py` into
+   `data/sft/mid/{2k,8k,16k}/<category>/` and `data/sft/post/<category>/`
+   (`docs/sft-prep.md`). Each (context, category) is its own source in
+   `configs/sources.yaml`, so the stage configs set category shares
+   directly. Stage A is classical only; ARC-AGI is not used in midtraining.
 
 TensorBoard shows `data/sft_share_scheduled` against `data/sft_share_actual`,
 and `data/<source>/dropped_long` (conversations longer than the stage's

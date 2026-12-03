@@ -21,6 +21,7 @@ Output enters the normal pipeline at stage 1 (`docs/sft-prep.md`) as
 | T5 Stack Exchange answers | classical/reasoning | ~20M | Stack Exchange questions (non-code sites) |
 | T6 writing and editing | classical/writing | ~10M | WildChat writing requests, writing.stackexchange, CoEdIT sources |
 | spare | — | ~10M | |
+| T7 GUI computer use | agentic/computer | ~20M (separate: Fedora VM, Qwen3.8-27B) | task generator + superuser/askubuntu/webapps questions |
 
 The two thinnest categories, assistant and support, get the most. Coding,
 instruction following and general tool use get nothing: the downloads cover
@@ -178,6 +179,159 @@ or a CoEdIT source text) → teacher drafts → user simulator asks for 1–4
 revisions (tone, length, audience, structure, specific line edits) → teacher
 revises. The final draft must apply every requested change. A judge checks
 each revision against its instruction.
+
+## T7 GUI computer use (agentic/computer)
+
+Operating desktop and web apps through a text view of the screen. The
+downloads have none (Qwen4-Max's "cua-office" is shell work, and shell
+work is covered). Separate from the 90M budget above: it runs on the Fedora
+VM with **Qwen3.8-27B (NVFP4), 8 agents, 32k context each, int8 KV cache**.
+Target: about **20M teacher-written tokens** (about 80M rendered, most of it
+observations the student is not trained on), from about 3,000 tasks with 2–3
+attempts each, keeping the successes. The teacher's own tokens are cheap;
+environment steps (act, redraw, parse: 1–3 s) set the pace, about 2–4 steps/s
+for 8 agents, so 20M tokens is roughly 6–12 hours.
+
+### The rule everything follows
+
+**The agent sees the screen only as text, and the teacher acts only on that
+text.** The student is text-only, so at deployment it will see the screen
+through the same kind of screen-to-text converter. If the teacher acted on a
+screenshot, the student would learn actions it has no evidence for. The
+converter is therefore part of the product: versioned, its version in every
+record's `meta`, and shipped with the model.
+
+### Environment (Fedora VM)
+
+- One X11 display per agent (Xvfb, `:1`–`:8`) with XFCE: Fedora's GNOME is
+  Wayland-only, and input automation (xdotool) and simple screen capture
+  need X11. AT-SPI accessibility works there; the GNOME apps run fine.
+- Each agent has its own user and home directory, restored from a snapshot
+  before every task (a template home copied with `cp -a`, or a podman
+  container per display).
+- Apps: LibreOffice Writer, Calc and Impress; Thunderbird; Firefox; the
+  Files manager; Settings; Calendar; Contacts; a document viewer; GIMP;
+  Inkscape; a media player; games (Mines, Sudoku, Chess, Solitaire, 2048;
+  3D: Luanti, SuperTuxKart).
+- Self-hosted sites in podman (one copy shared, with per-agent accounts):
+  Gitea, Nextcloud, WordPress, a demo shop, a wiki, a mail server for
+  Thunderbird. Reset from database snapshots per task.
+- Not used: OSWorld and WebArena tasks (benchmarks). Their open-source apps
+  are fine; their task lists are not.
+
+### Screen to text (`scripts/sftgen/gui/observe.py`, shared with deployment)
+
+1. **Accessibility tree** (default, CPU, exact): AT-SPI for desktop apps,
+   the browser accessibility tree through Playwright or CDP for pages. Keep
+   visible, interactive or text-bearing nodes; collapse containers with no
+   such children. One line per element:
+   `[17] button "Save" focused @(812,44,64,28)`. Typical screen: 1–3k tokens.
+2. **Screen parser** when the tree is thin (canvas apps, images, games): OCR
+   with boxes (PaddleOCR or Tesseract) plus an element detector with short
+   captions (OmniParser-style), in the same line format with `[o12]` refs.
+3. **Scene description** for 2D/3D views: a local vision-language model
+   describing layout on a fixed grid and 0–1000 coordinates ("player centre
+   E5; door left, B4–B5; enemy upper right, moving left"), plus what changed
+   since the last description. Slow: only when layers 1–2 return almost
+   nothing, or when the agent calls `describe_screen()`.
+4. After the first observation of a task, observations are **diffs**
+   (opened, closed, changed, focus) with a full view every 5 steps or on
+   `observe()`.
+
+### Actions
+
+`click(ref | x, y)`, `double_click`, `right_click`, `type(text)`,
+`key(combo)`, `scroll(direction, amount)`, `drag(from, to)`, `wait(seconds)`,
+`observe()`, `describe_screen()`, `notes(text)`, `ask_user(question)`,
+`done(summary)`.
+
+### Context policy (`scripts/sftgen/gui/context.py`, shared with deployment)
+
+32k tokens per agent. The last 3 observations stay in full; older ones
+become one-line stubs (`[observation elided: Calc, sheet "Q3", B4 selected]`).
+Agent turns (short thinking plus the action) are all kept. `notes` is a
+scratchpad shown at the top of every turn, so facts never live only in an
+elided observation. Past 24k tokens, the oldest turns are replaced by a
+summary turn written by the agent; the summary stays in the trace, so the
+student learns to work from one. Budget per episode: header ~1.5k, ~250
+tokens per step, 3 full observations ~6k: 25 steps ≈ 14k, 40 steps ≈ 18k.
+
+### Harness variation (so the model learns the skill, not one template)
+
+Each episode samples, and records in `meta.harness`:
+- tool schema: element refs or coordinates; one combined
+  `computer(action=...)` tool or separate tools; 3 naming sets
+  (`click` / `left_click` / `mouse_click`, ...);
+- observation rendering: indented tree, flat list, or JSON lines (same
+  information);
+- system prompt: one of ~20 wordings; with or without `notes`; context
+  policy thresholds varied (2–4 full observations, compaction at 20–28k).
+
+### Tasks (`scripts/sftgen/gui/tasks.py`)
+
+Variety comes from sampling, not from asking the model to be diverse. Each
+task-writing call gets one cell:
+
+| Dimension | Values |
+|---|---|
+| persona (~60) | accountant, nurse, teacher, paralegal, landlord, PhD student, retiree, shop owner, HR coordinator, journalist, ... |
+| apps (1–3) | from the list above |
+| task type | create, edit, find, organize, configure, convert or export, multi-app workflow, recover from an error, impossible (explain) |
+| difficulty | 3–8 steps (8k bucket), 10–20, 25–40 |
+| starting state | clean, cluttered, wrong file open, error dialog showing, half-finished |
+| request style | terse, detailed, vague, typos, non-native English, goal without method |
+
+About 30% of tasks start from a real question: `scripts/sftgen/seeds_gui.py`
+pulls "how do I do X in app Y" questions from superuser, askubuntu, webapps,
+graphicdesign, photo, gaming and ux Stack Exchange into
+`data/sft/seeds/gui.jsonl`, with the accepted answer as a reference for the
+task writer only.
+
+Task-writing prompt (one call per task, temperature 0.9):
+
+```
+You write realistic computer tasks for a desktop-automation test bed
+(Fedora, XFCE, the apps listed below, files under /home/agent).
+
+Cell: persona={persona}; apps={apps}; type={type}; difficulty={difficulty}
+({steps} steps); starting state={state}; request style={style}.
+{optional: Real question this task is based on: <seed text>}
+Tasks already written for this cell (do something different):
+{last 20 titles}
+
+Return JSON with:
+  "title": a few words,
+  "scenario": who the user is and why they need this (2-3 sentences),
+  "instruction": what the user types to the assistant, in the request style,
+  "setup": files to create (path + full content), emails, calendar
+     entries, site accounts or posts - everything the task needs to exist,
+  "checker": a Python function check(home: str) -> bool that inspects the
+     final state (file contents, app config, the site database via its API)
+     and returns True only when the task is done correctly,
+  "needs_user": true if the instruction is deliberately missing a detail
+     the assistant must ask for, with "user_answer" giving it.
+Only apps from the list. No real people, no real accounts, no real
+addresses. The checker must not depend on how the task was done.
+```
+
+Every task is validated before an agent sees it: the setup script runs
+cleanly, `check()` returns False on the starting state, the title is not a
+near-duplicate of the cell's earlier tasks (MinHash afterwards as well), and
+no cell exceeds its cap. About 15% have `needs_user`; a simulated user
+answers `ask_user` from `user_answer` and otherwise says "I don't know".
+
+### Records and outcome
+
+Normalized records (`docs/sft-prep.md`) in `data/sft/gen/gui/`, source
+`gen-gui`, category `agentic/computer`, teacher `qwen3.8-27b`.
+Observations are `tool` turns (no loss); the agent's thinking and actions
+are trained. `meta` holds task id, cell, harness variant, converter version,
+context-policy settings, attempt number and the checker result. Outcome =
+the checker (or, for the few tasks without a scriptable end state, a judge
+reading the final observation). Successes go to SFT; failures to
+`_failed/`. Acceptance as for the other tasks, plus: success rate per app
+reported; no app above 15% of episodes; at least 20% of episodes include a
+recovery (an action failed, the agent noticed and fixed it).
 
 ## Running it
 

@@ -52,12 +52,82 @@ def load_run(args):
 
     model = build_model(cfg.model)
     payload = torch.load(path, map_location="cpu", weights_only=False)
-    model.load_state_dict(strip_prefix(payload["model"]))
+    sd = strip_prefix(payload["model"])
+    emb = sd.get("tok_emb.weight")
+    if emb is not None and emb.shape[0] != cfg.model.vocab_size:
+        sys.exit(f"[gen] {path} has a {emb.shape[0]:,}-token vocabulary but "
+                 f"{args.config} builds {cfg.model.vocab_size:,}. Use the config "
+                 f"the checkpoint was trained with: midtraining / post-training "
+                 f"checkpoints (extended vocab, chat special tokens) need their "
+                 f"stage config, e.g. configs/700m-mid-a.yaml.")
+    model.load_state_dict(sd)
     model.eval()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model.to(device)
-    info = {"path": path, "step": payload.get("step"), "device": device}
+    payload_step = payload.get("step")
+    del payload, sd
+    device = place_model(model, getattr(args, "device", "auto"))
+    info = {"path": path, "step": payload_step, "device": device}
     return cfg, tok, model, info
+
+
+# Room left on the GPU beyond the weights: KV cache + activations + allocator
+# slack. Generation is batch 1, so this is generous even at long contexts.
+_CUDA_HEADROOM = 1.5 * 2**30
+
+
+def _model_bytes(model) -> int:
+    return sum(t.numel() * t.element_size()
+               for t in list(model.parameters()) + list(model.buffers()))
+
+
+def place_model(model, want: str = "auto") -> str:
+    """Put the model on the GPU if it fits, else keep it on CPU / system RAM.
+
+    want: "auto" (GPU when free VRAM covers weights + headroom), "cuda", "cpu".
+    Even when the free-memory check passes, a CUDA OOM while moving falls back
+    to CPU instead of crashing (another process can grab VRAM in between)."""
+    if want == "cpu" or not torch.cuda.is_available():
+        if want == "cuda":
+            print("[gen] --device cuda asked for, but CUDA is not available; using CPU")
+        return "cpu"
+    need = _model_bytes(model) + _CUDA_HEADROOM
+    if want == "auto":
+        try:
+            free, total = torch.cuda.mem_get_info()
+        except RuntimeError as e:          # a full GPU can fail context creation
+            print(f"[gen] CUDA unusable ({str(e).splitlines()[0]}); using CPU + system RAM")
+            return "cpu"
+        if free < need:
+            print(f"[gen] GPU has {free / 2**30:.1f} GiB free of {total / 2**30:.1f}, "
+                  f"model needs ~{need / 2**30:.1f}; using CPU + system RAM "
+                  f"(--device cuda to force)")
+            return "cpu"
+    try:
+        model.to("cuda")
+        return "cuda"
+    except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+        if not isinstance(e, torch.cuda.OutOfMemoryError) and "out of memory" not in str(e):
+            raise
+        model.to("cpu")
+        torch.cuda.empty_cache()
+        print("[gen] CUDA out of memory while loading; using CPU + system RAM")
+        return "cpu"
+
+
+def generate_safe(model, info, ids, **kw):
+    """model.generate on info["device"]; on a CUDA OOM mid-generation (long
+    prompt, growing KV cache, something else took the VRAM) move the model to
+    CPU for the rest of the session and retry once there."""
+    try:
+        return model.generate(ids.to(info["device"]), **kw)
+    except torch.cuda.OutOfMemoryError:
+        if info["device"] != "cuda":
+            raise
+        model.to("cpu")
+        torch.cuda.empty_cache()
+        info["device"] = "cpu"
+        print("[gen] CUDA out of memory during generation; moved the model to "
+              "CPU + system RAM for the rest of this session (slower)")
+        return model.generate(ids.to("cpu"), **kw)
 
 
 def encode_prompt(tok, cfg, prompt, device):
@@ -68,10 +138,10 @@ def encode_prompt(tok, cfg, prompt, device):
     return torch.from_numpy(np.asarray(ids, dtype=np.int64)).unsqueeze(0).to(device)
 
 
-def run_generate(model, tok, cfg, prompt, args, device):
-    t = encode_prompt(tok, cfg, prompt, device)
-    out = model.generate(
-        t, max_new_tokens=args.max_tokens, temperature=args.temperature,
+def run_generate(model, tok, cfg, prompt, args, info):
+    t = encode_prompt(tok, cfg, prompt, info["device"])
+    out = generate_safe(
+        model, info, t, max_new_tokens=args.max_tokens, temperature=args.temperature,
         top_k=args.top_k, top_p=args.top_p, eos_id=tok.eos_id,
         repetition_penalty=args.repetition_penalty)
     gen_ids = torch.cat(out).view(-1).tolist() if out else []
@@ -122,6 +192,8 @@ def main():
     ap.add_argument("--repetition-penalty", type=float, default=1.0,
                     help="penalize tokens already in prompt/output "
                          "(1.0 = off; 1.1-1.3 typical)")
+    ap.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
+                    help="auto = GPU if the model fits in free VRAM, else CPU + RAM")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--selftest", action="store_true",
                     help="run the KV-cache-vs-full-forward check and exit")
@@ -144,7 +216,7 @@ def main():
           f"max={args.max_tokens} tokens")
 
     if args.prompt is not None:
-        run_generate(model, tok, cfg, args.prompt, args, info["device"])
+        run_generate(model, tok, cfg, args.prompt, args, info)
         return
 
     print("[gen] interactive mode: type a prompt, empty line or 'q' to quit")
@@ -155,7 +227,7 @@ def main():
             break
         if not line or line.lower() in ("q", "quit", "exit"):
             break
-        run_generate(model, tok, cfg, line, args, info["device"])
+        run_generate(model, tok, cfg, line, args, info)
 
 
 if __name__ == "__main__":

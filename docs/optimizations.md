@@ -193,6 +193,22 @@ Adam) stays off; it is there for the 1.4B config.
   into full windows. SFT conversations are packed first-fit into windows from
   a 64-conversation buffer; only the leftover tail of a window is padding, and
   it gets no loss.
+- **Exact resume** (added 2026-11-28). A checkpoint stores each source's
+  read position (`data_state`) and the positions of rows read but not yet
+  trained on (`data_pending`): those sitting in the shuffle buffer, the SFT
+  packing buffer and the window being built. A resume starts the cursor just
+  before the oldest pending row and, up to the saved position, hands out
+  only the pending ones, so nothing is skipped or repeated. The cost is one
+  re-read from that oldest row (no tokenizing of the rows passed over).
+  Before this, each resume skipped a whole buffer per source: 20,000 docs,
+  about 350M tokens for arXiv. The one thing still not replayed is the
+  partial window of a document source (under one window of tokens).
+  Checkpoints from before the change have no `data_pending` and resume as
+  before.
+- **Token-capped shuffle buffer** (`data.shuffle_buffer_tokens`, 50M in
+  midtraining). A buffer of 20,000 arXiv papers is 1.4 GB of RAM and a long
+  re-read on resume; capped by estimated tokens (characters / 4) it holds
+  about 2,800. Short-document sources still hit the document limit first.
 
 ## Per-stage throughput
 

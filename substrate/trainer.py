@@ -112,11 +112,12 @@ def _mix_spec(cfg) -> str:
 
 
 def _mixed_resume(cfg, model, opt, train_ds, last, cfg_hash, data_files,
-                  carried_state, ckpt_extra, quiet) -> int:
+                  carried_state, ckpt_extra, quiet, carried_pending=None) -> int:
     """Resume (same run) or continue (next stage, --continue-from) a mixed-
     stream run. Returns the first step to train; fills ckpt_extra and
     carried_state; points train_ds at the recorded data positions."""
     spec = _mix_spec(cfg)
+    carried_pending = {} if carried_pending is None else carried_pending
     src, start_step = None, 0
     if last:
         src = load_ckpt(last, model, opt)
@@ -168,6 +169,7 @@ def _mixed_resume(cfg, model, opt, train_ds, last, cfg_hash, data_files,
     salts = {}
     if src is not None:
         ds_state = src.get("data_state") or {}
+        ds_pend = src.get("data_pending") or {}
         rec_files = src.get("data_files") or {}
         salts = src.get("data_salts")
         if salts is None and isinstance(src.get("data_mix"), dict):
@@ -177,6 +179,8 @@ def _mixed_resume(cfg, model, opt, train_ds, last, cfg_hash, data_files,
         for n, rows in ds_state.items():
             if n not in data_files:
                 carried_state[n] = rows          # not in this stage: carry forward
+                if n in ds_pend:
+                    carried_pending[n] = ds_pend[n]
             elif n in rec_files and rec_files[n] != data_files[n]:
                 if not quiet:
                     print(f"[trainer] data: {n} has {data_files[n]} files now vs "
@@ -184,6 +188,7 @@ def _mixed_resume(cfg, model, opt, train_ds, last, cfg_hash, data_files,
             else:
                 keep[n] = rows
         train_ds.resume_state = keep
+        train_ds.resume_pending = {n: ds_pend[n] for n in keep if n in ds_pend}
         train_ds.load_sched_state(src.get("data_sched"))
         if keep and not quiet:
             print("[trainer] data: continuing read positions ("
@@ -212,6 +217,8 @@ def _log_mix(writer, train_ds, step):
                       sched_value(train_ds.sft_share, step) if sft else 0.0, step)
     for k, st in train_ds.sft_stats().items():
         writer.add_scalar(f"data/{k}/dropped_long", st["dropped_long"], step)
+    for k, e in train_ds.epochs().items():
+        writer.add_scalar(f"data/{k}/epochs", e, step)
 
 
 def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
@@ -283,7 +290,8 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
         train_ds = MixedStreamDataset(
             doc_sources, sft_sources, cfg.data.sft_share, tokenizer,
             seq_len=cfg.model.seq_len, text_key=cfg.data.text_key,
-            shuffle_buffer=cfg.data.shuffle_buffer, seed=cfg.train.seed)
+            shuffle_buffer=cfg.data.shuffle_buffer, seed=cfg.train.seed,
+            buffer_tokens=cfg.data.shuffle_buffer_tokens)
         loader = torch.utils.data.DataLoader(
             train_ds, batch_size=cfg.train.micro_bs, num_workers=0,
             pin_memory=(device == "cuda"), drop_last=True)
@@ -350,9 +358,11 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
     if data_files:
         ckpt_extra["data_files"] = data_files
     carried_state = {}   # positions of sources dropped from the mix, kept for later
+    carried_pending = {}  # and their unread buffered rows
     if mixed_mode:
         start_step = _mixed_resume(cfg, model, opt, train_ds, last, cfg_hash,
-                                   data_files, carried_state, ckpt_extra, quiet)
+                                   data_files, carried_state, ckpt_extra, quiet,
+                                   carried_pending)
     elif last is None and cfg.train.continue_from:
         raise SystemExit("--continue-from needs the mixed stream (data.doc_mask "
                          "or data.sft_mix): it carries data positions by source")
@@ -464,9 +474,14 @@ def fit(cfg: SubstrateConfig, tokenizer, quiet=False, interrupt=None):
         if state and carried_state:
             state = {**carried_state, **state}
         if mixed_mode:
+            pending = train_ds.data_pending()
+            if pending is None:          # not iterated yet: keep what we resumed with
+                pending = dict(train_ds.resume_pending or {})
+            pending = {**carried_pending, **pending}
             state = state or (dict(carried_state, **(train_ds.resume_state or {}))
                               or None)
-            extra = {**extra, "data_sched": train_ds.sched_state()}
+            extra = {**extra, "data_sched": train_ds.sched_state(),
+                     "data_pending": pending}
         return {**extra, "data_state": state} if state else extra
 
     if not sft_mode and not mixed_mode:

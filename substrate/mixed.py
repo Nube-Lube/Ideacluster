@@ -67,7 +67,7 @@ class _DocWindows(_SourceStream):
         L = self.seq_len
         ids_buf = np.empty(0, dtype=np.int64)
         st_buf = np.empty(0, dtype=bool)
-        for doc in self._shuffled():
+        for _, doc in self._shuffled():
             ids = self.tokenizer.encode(doc)
             if len(ids) == 0:
                 continue
@@ -92,13 +92,18 @@ class _SFTWindows(_SourceStream):
         self.dropped_long = 0
         self.dropped_empty = 0
         self.packed = 0
+        self._pend_ords: List[int] = []   # rendered, waiting to be packed
+        self._win_ords: List[int] = []    # packed into the window being built
 
     def _docs(self):
         for row in self.cursor:
             if row is None:
                 yield None
             elif isinstance(row, dict) and row.get("messages"):
-                yield row
+                yield self.cursor.pos, row
+
+    def pending(self) -> List[int]:
+        return sorted(set(super().pending()) | set(self._pend_ords) | set(self._win_ords))
 
     def _emit(self, ids: List[int], labels: List[int], starts: List[bool]) -> Dict:
         L, n = self.seq_len, len(ids)
@@ -115,19 +120,23 @@ class _SFTWindows(_SourceStream):
         L = self.seq_len
         rows = self._shuffled()
         pend: list = []
+        ords = self._pend_ords             # parallel to pend
+        win = self._win_ords
         ids: List[int] = []
         labels: List[int] = []
         starts: List[bool] = []
         streak = 0
         while True:
             while len(pend) < self.PACK_BUFFER:
-                r = self.fmt.render(next(rows))
+                o, row = next(rows)
+                r = self.fmt.render(row)
                 if r is None:
                     self.dropped_empty += 1
                 elif len(r[0]) > L:
                     self.dropped_long += 1
                 else:
                     pend.append(r)
+                    ords.append(o)
                     streak = 0
                     continue
                 streak += 1
@@ -139,24 +148,29 @@ class _SFTWindows(_SourceStream):
             room = L - len(ids)
             j = next((i for i, (a, _) in enumerate(pend) if len(a) <= room), None)
             if j is None:
-                yield self._emit(ids, labels, starts)
+                w = self._emit(ids, labels, starts)
                 ids, labels, starts = [], [], []
+                win.clear()
+                yield w
                 continue
             a, b = pend.pop(j)
+            win.append(ords.pop(j))
             ids += a
             labels += b
             starts += [True] + [False] * (len(a) - 1)
             self.packed += 1
             if len(ids) == L:
-                yield self._emit(ids, labels, starts)
+                w = self._emit(ids, labels, starts)
                 ids, labels, starts = [], [], []
+                win.clear()
+                yield w
 
 
 class MixedStreamDataset(IterableDataset):
     def __init__(self, doc_sources: List[Source], sft_sources: List[Source],
                  sft_share, tokenizer, seq_len: int, text_key: str = "text",
                  shuffle_buffer: int = 20000, sft_shuffle_buffer: int = 2000,
-                 seed: int = 0):
+                 seed: int = 0, buffer_tokens: int = 0):
         super().__init__()
         self.doc_sources = list(doc_sources)
         self.sft_sources = list(sft_sources)
@@ -169,10 +183,12 @@ class MixedStreamDataset(IterableDataset):
         self.text_key = text_key
         self.shuffle_buffer = shuffle_buffer
         self.sft_shuffle_buffer = sft_shuffle_buffer
+        self.buffer_tokens = buffer_tokens   # document sources only
         self.seed = seed
         self.fmt = ChatFormat(tokenizer) if self.sft_sources else None
         self.step = 0                  # global step; the trainer keeps it current
         self.resume_state = None       # {source: rows read}
+        self.resume_pending = None     # {source: [row ordinals to replay]}
         self.salts = None              # {source: seed salt}
         self.credits: Dict[str, float] = {}
         self.last_n = float(seq_len)
@@ -221,6 +237,16 @@ class MixedStreamDataset(IterableDataset):
             return None
         return {k: s.rows_read for k, s in self._streams.items()}
 
+    def data_pending(self):
+        """{source: ordinals of rows read but not yet trained on}; a resume
+        replays them (see _RowCursor)."""
+        if not self._streams:
+            return None
+        return {k: s.pending() for k, s in self._streams.items()}
+
+    def epochs(self) -> Dict[str, float]:
+        return {k: s.cursor.epoch_frac for k, s in self._streams.items()}
+
     def sched_state(self) -> Dict:
         return {"credits": dict(self.credits), "last_n": self.last_n}
 
@@ -241,15 +267,18 @@ class MixedStreamDataset(IterableDataset):
 
     def __iter__(self):
         state = self.resume_state or {}
+        pend = self.resume_pending or {}
         self._streams = {}
         for s in self.doc_sources:
             self._streams[s.name] = _DocWindows(
                 s, self.tokenizer, self.seq_len, self.text_key, self.shuffle_buffer,
-                self._seed(s.name), start_rows=int(state.get(s.name, 0)))
+                self._seed(s.name), start_rows=int(state.get(s.name, 0)),
+                replay=pend.get(s.name), buffer_tokens=self.buffer_tokens)
         for s in self.sft_sources:
             self._streams[s.name] = _SFTWindows(
                 s, self.tokenizer, self.seq_len, "messages", self.sft_shuffle_buffer,
-                self._seed(s.name), start_rows=int(state.get(s.name, 0)), fmt=self.fmt)
+                self._seed(s.name), start_rows=int(state.get(s.name, 0)),
+                replay=pend.get(s.name), fmt=self.fmt)
         its = {k: iter(v) for k, v in self._streams.items()}
         while True:
             name = self._pick(self.weights(self.step))

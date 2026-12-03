@@ -10,7 +10,7 @@ on its own.
 |---|---|---|---|
 | 1. normalize, count, mechanical filters | `data/sft/stage1/` | `scripts/sftprep/stage1.py` | no |
 | 2. judge passes (quality, truncation, category, agreement) | `data/sft/stage2/` | local model, batched (vLLM / SGLang) | yes |
-| 3. select, chop, mix, write training files | `data/sft/mid/`, `data/sft/post/` | `scripts/sftprep/stage3.py` (to write) | no |
+| 3. select, split, mix, write training files | `data/sft/mid/`, `data/sft/post/` | `scripts/sftprep/stage3.py`, `split.py` | no |
 
 Review of all three: `docs/sft-review-rubric.md`. Generated data
 (`docs/sft-generation-spec.md`) enters at stage 1 like any other source.
@@ -49,7 +49,7 @@ where the source says (benchmark name, config); stage 2 reclassifies the rest.
 
 `python scripts/sftprep/stage1.py --category agentic --workers 4`
 
-Per source, in `scripts/sftprep/agentic.py` (`classical.py` to follow), an
+Per source, in `scripts/sftprep/agentic.py` and `classical.py`, an
 adapter converts the raw rows. Stage 1 then drops, and counts, in this order:
 
 | Reason | Rule |
@@ -113,19 +113,55 @@ be used: records in buckets a stage will train on, after stage 1.
 
 ## Stage 3 (select and write)
 
+Decisions of 2026-11-28 (review findings 3–5):
+
+- **No ARC-AGI in midtraining.** `classical/arc` is left out of every
+  midtraining folder; its few records under 32k are an option for post-training.
+- **Benchmark decontamination.** `scripts/sftprep/decontam.py` lists records
+  whose system, user or assistant text shares a 13-word span (after
+  lowercasing, words only) with any item of the benchmarks `bench.py` can
+  score: ARC-Easy/Challenge, PIQA, SciQ, HellaSwag, OpenBookQA, GSM8K, MMLU
+  (`_reports/contamination.jsonl`). Stage 3 drops them. Paraphrases are not
+  caught; the stage 2 judge can flag them.
+- **Stack Exchange is its own category** (`human`), held to 15% of classical
+  by weight. In one shared folder it would have been about 30% of short
+  classical tokens, because it is the largest pool, and its turns have no
+  reasoning (an empty, masked think block).
+- **Length buckets match the stage contexts:** 2k, 8k, 16k, 32k. A record is
+  written once, to the smallest bucket it fits; each stage's source reads its
+  bucket and all shorter ones (`configs/sources.yaml`). Stage A (2k) is
+  classical only, so agentic records are not chopped to 2k.
+
+Steps:
+
 - **Cross-source dedup:** one copy per conversation hash, preferring the
   source with an outcome label, then the newer teacher. Prompts shared by
   several teachers are capped at 2 copies.
-- **Chopping** (records over the stage's context, up to ~3×): keep the
-  header (system, tools, task, first assistant turn) in every piece, replace
-  older tool outputs with `[output elided]`, keep recent turns in full, and
-  set `"train": false` on assistant turns already trained in an earlier
-  piece. Longer records go to post-training (32k) or are dropped.
+- **Splitting agentic traces over 16k** (`scripts/sftprep/split.py`,
+  2026-11-28: whole steps only, nothing truncated or summarized). A piece is
+  the header (every message before the first assistant turn: system prompt
+  with the tool list, the task) followed by whole consecutive steps (a step
+  is an optional user message, the assistant turn and the tool results it
+  got). The step just before a piece's first one is carried as context
+  (`"train": false`) when it fits, so the first trained step sees the tool
+  result it answers. A step that uses a path, URL, id, file name or long
+  number seen earlier in the full trace but in nothing the piece shows is
+  kept as context with `"train": false` (visibility check). Tool lists stay
+  verbatim; a header over 60% of a context gets no pieces there (OpenClaw's
+  17.7k header: none at 16k), and only a header too long for every context
+  (exgentic's ~470 tools) is cut to the tools the trace calls plus random
+  others. Each long trace takes one form: 16k pieces in `mid/16k` (stage C
+  and post), chosen until a category's 16k-usable data (native plus pieces)
+  is about twice what stage C needs, otherwise whole (16k–32k) or 32k pieces in
+  `post`. Stage B (8k) reads whole traces only. UltraData General_Agent is
+  relabelled `assistant` (it is the OpenClaw personal-assistant harness).
 - **Split to training folders** by bucket and category:
-  `data/sft/mid/{classical,agentic}-short` (≤8k, stages A–B),
-  `-long` (≤16k, stage C), `data/sft/post/` (≤32k). Per-category sources in
-  `configs/sources.yaml` so the category split is a token share in
-  `sft_mix`, not a property of the files.
-- **Manifest:** `data/sft/mid/MANIFEST.json` with rows, tokens and epochs
-  expected per source at the planned schedule, so over-repetition shows
-  before training.
+  `data/sft/mid/2k/<category>/` (≤2,048 tokens), `mid/8k/` (2,049–8,192),
+  `mid/16k/` (8,193–16,384), `data/sft/post/<category>/` (16,385–32,768).
+  Category names drop the classical/agentic prefix (`human`, `reasoning`,
+  `math`, `chat`, `instruct`, `writing`; `general`, `assistant`, `coding`,
+  `support`, `search`, later `computer`).
+- **Manifest:** `data/sft/MANIFEST-<side>.json` with units (records or
+  pieces), tokens and epochs expected per category at the planned schedule,
+  plus split statistics (pieces, steps used, steps masked by the visibility
+  check), so over-repetition shows before training.

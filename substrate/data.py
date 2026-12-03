@@ -159,17 +159,41 @@ class _RowCursor:
     files and row groups from footer metadata, without reading them - so a
     resumed run continues where it stopped instead of replaying the data from
     the top. Yields None at each epoch boundary.
+
+    `replay` (row ordinals <= start, 1-based like `pos`) are rows that were
+    read before the checkpoint but never trained on (they sat in a shuffle or
+    packing buffer). The cursor then starts just before the oldest of them
+    and, up to `start`, hands out only those rows, so a resume neither skips
+    nor repeats a document. `epochs` counts completed passes (including any
+    the start-skip crossed).
     """
 
-    def __init__(self, files_fn, seed: int, start: int = 0):
+    def __init__(self, files_fn, seed: int, start: int = 0, replay=None):
         self.files_fn = files_fn
         self.seed = seed
-        self.start = int(start)
-        self.pos = int(start)
+        self.until = int(start)
+        self.only = {int(x) for x in (replay or ()) if 0 < int(x) <= int(start)}
+        self.start = (min(self.only) - 1) if self.only else int(start)
+        self.pos = self.start
+        self.epochs = 0
+        self.epoch_rows = 0      # rows per epoch, once a boundary has been seen
+
+    def unread_replay(self):
+        """Replay rows not read yet (a checkpoint taken mid-replay keeps them)."""
+        return [o for o in self.only if o > self.pos]
+
+    @property
+    def epoch_frac(self) -> float:
+        """Passes over the source so far (fractional once one epoch's length
+        is known)."""
+        if not self.epoch_rows:
+            return float(self.epochs)
+        return max(self.pos, self.until) / self.epoch_rows
 
     def __iter__(self):
         rng = random.Random(self.seed)
         skip = self.start
+        seen = 0                 # rows in this epoch, skipped ones included
         while True:
             files = list(self.files_fn())
             rng.shuffle(files)
@@ -179,16 +203,24 @@ class _RowCursor:
                         n = _parquet_rows(path)
                         if skip >= n:
                             skip -= n
+                            seen += n
                             continue
+                    seen += skip
                     rows, skip = _read_parquet(path, skip=skip), 0
                 else:
                     rows = _read_jsonl(path)   # no footer: skip by reading
                 for row in rows:
+                    seen += 1
                     if skip:
                         skip -= 1
                         continue
                     self.pos += 1
+                    if self.pos <= self.until and self.pos not in self.only:
+                        continue             # trained on before the checkpoint
                     yield row
+            self.epochs += 1
+            self.epoch_rows = seen
+            seen = 0
             yield None
 
 
@@ -293,22 +325,31 @@ class _SourceStream:
     """
 
     def __init__(self, source: Source, tokenizer, seq_len: int, text_key: str,
-                 shuffle_buffer: int = 50000, seed: int = 0, start_rows: int = 0):
+                 shuffle_buffer: int = 50000, seed: int = 0, start_rows: int = 0,
+                 replay=None, buffer_tokens: int = 0):
         self.source = source
         self.tokenizer = tokenizer
         self.seq_len = seq_len
         self.text_key = text_key
         self.shuffle_buffer = shuffle_buffer
         self.seed = seed
+        # buffer_tokens > 0 also caps the buffer by estimated tokens (chars/4),
+        # so a long-document source (arXiv) holds a few thousand docs, not 20k
+        self.buffer_tokens = int(buffer_tokens)
         self._files = None
-        # Read position. Rows still in the shuffle buffer when a checkpoint is
-        # taken count as read, so a resume skips them (<= shuffle_buffer docs
-        # per source never seen) rather than replaying anything.
-        self.cursor = _RowCursor(self._files_or_raise, seed, start_rows)
+        self._buf: list = []      # (ordinal, doc) waiting in the shuffle buffer
+        # Read position plus the rows read but not yet trained on (pending()),
+        # which a resume replays: nothing is skipped and nothing repeated.
+        self.cursor = _RowCursor(self._files_or_raise, seed, start_rows, replay)
 
     @property
     def rows_read(self) -> int:
-        return self.cursor.pos
+        return max(self.cursor.pos, self.cursor.until)
+
+    def pending(self) -> List[int]:
+        """Ordinals of rows read but not yet emitted in a window. Subclasses
+        that hold rows after the shuffle buffer add theirs."""
+        return sorted({o for o, _ in self._buf} | set(self.cursor.unread_replay()))
 
     def _files_or_raise(self) -> List[str]:
         files = self.files()
@@ -342,36 +383,50 @@ class _SourceStream:
         return self._files
 
     def _docs(self):
+        """(ordinal, doc) pairs; None at each epoch boundary."""
         for row in self.cursor:  # re-epochs forever; None = epoch boundary
             if row is None:
                 yield None       # (consumed by _shuffled)
                 continue
             t = row.get(self.text_key)
             if t:
-                yield t
+                yield self.cursor.pos, t
+
+    @staticmethod
+    def _est_tokens(doc) -> int:
+        return len(doc) // 4 if isinstance(doc, str) else 0
 
     def _shuffled(self):
-        buf: list = []
+        """(ordinal, doc) in shuffled order."""
+        buf = self._buf
         target = max(1, self.shuffle_buffer)
+        cap = self.buffer_tokens
+        est = 0
         rng = random.Random(self.seed + 7)
-        for doc in self._docs():
-            if doc is None:
+        for item in self._docs():
+            if item is None:
                 # epoch boundary: if the whole corpus couldn't fill the buffer,
                 # shrink the target so we can never starve (infinite-hang guard)
                 if len(buf) < target:
                     target = max(1, len(buf))
                 continue
-            buf.append(doc)
-            if len(buf) >= target:
+            buf.append(item)
+            if cap:
+                est += self._est_tokens(item[1])
+            while buf and (len(buf) >= target or (cap and est >= cap)):
                 i = rng.randrange(len(buf))
                 buf[i], buf[-1] = buf[-1], buf[i]
-                yield buf.pop()
-        yield from buf
+                out = buf.pop()
+                if cap:
+                    est -= self._est_tokens(out[1])
+                yield out
+        while buf:
+            yield buf.pop()
 
     def _token_stream(self):
         eos = self.tokenizer.eos_id
         leftover = np.empty(0, dtype=np.int64)
-        for doc in self._shuffled():
+        for _, doc in self._shuffled():
             ids = self.tokenizer.encode(doc)
             if len(ids) == 0:
                 continue

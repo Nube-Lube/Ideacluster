@@ -10,9 +10,23 @@ model:
   seq_len: 16384
   rope_theta: 1000000.0
 data:
+  # Classical vs agentic 85/15 -> 50/50 across midtraining, as before;
+  # within classical: human 15, reasoning 32, math 20, chat 22,
+  # instruct 10, writing 1 (user, 2026-11-28); within agentic: the user's
+  # 30/25/13/13/9 for general/assistant/coding/support/search, with
+  # computer use's 10 spread over them until its data exists.
   sft_mix:
-    sft-classical-long: [[70000, 85], [100000, 50]]
-    sft-agentic-long: [[70000, 15], [100000, 50]]
+    sft-16k-human: [[70000, 12.75], [100000, 7.5]]
+    sft-16k-reasoning: [[70000, 27.2], [100000, 16.0]]
+    sft-16k-math: [[70000, 17.0], [100000, 10.0]]
+    sft-16k-chat: [[70000, 18.7], [100000, 11.0]]
+    sft-16k-instruct: [[70000, 8.5], [100000, 5.0]]
+    sft-16k-writing: [[70000, 0.85], [100000, 0.5]]
+    sft-16k-general: [[70000, 5.0], [100000, 16.67]]
+    sft-16k-assistant: [[70000, 4.167], [100000, 13.89]]
+    sft-16k-coding: [[70000, 2.167], [100000, 7.222]]
+    sft-16k-support: [[70000, 2.167], [100000, 7.222]]
+    sft-16k-search: [[70000, 1.5], [100000, 5.0]]
 train:
   micro_bs: 1
   grad_accum: 8          # 1 x 8 x 16384 = 131,072

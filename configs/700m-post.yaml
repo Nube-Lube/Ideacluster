@@ -13,8 +13,20 @@ model:
   rope_theta: 1000000.0
 data:
   sft_share: 0.9
+  # 50/50 classical vs agentic, the same category shares as midtraining
+  # (user, 2026-11-28).
   sft_mix:
-    sft-post: 1.0
+    sft-post-human: 7.5
+    sft-post-reasoning: 16.0
+    sft-post-math: 10.0
+    sft-post-chat: 11.0
+    sft-post-instruct: 5.0
+    sft-post-writing: 0.5
+    sft-post-general: 16.67
+    sft-post-assistant: 13.89
+    sft-post-coding: 7.222
+    sft-post-support: 7.222
+    sft-post-search: 5.0
 train:
   micro_bs: 1
   grad_accum: 4          # 1 x 4 x 32768 = 131,072

@@ -15,9 +15,26 @@ model:
 data:
   mix:
     proof-pile-2-arxiv: [[71500, 16], [72500, 8]]
+  # Classical vs agentic 85/15 -> 50/50 across midtraining, as before;
+  # within classical: human 15, reasoning 32, math 20, chat 22,
+  # instruct 10, writing 1 (user, 2026-11-28). Within agentic, stage B only
+  # (user, 2026-11-28): general 66, support 23, coding 6, search 5,
+  # assistant 0 - B trains on whole traces up to 8k, and only 0.8M tokens of
+  # assistant, 8M of coding and 10M of search fit (data/sft/MANIFEST-agentic.json).
+  # Stage C and post keep the user's 30/25/13/13/9 (general/assistant/
+  # coding/support/search), with split traces. No computer use (post-training
+  # later, once T7 data exists).
   sft_mix:
-    sft-classical-short: [[70000, 85], [100000, 50]]
-    sft-agentic-short: [[70000, 15], [100000, 50]]
+    sft-8k-human: [[70000, 12.75], [100000, 7.5]]
+    sft-8k-reasoning: [[70000, 27.2], [100000, 16.0]]
+    sft-8k-math: [[70000, 17.0], [100000, 10.0]]
+    sft-8k-chat: [[70000, 18.7], [100000, 11.0]]
+    sft-8k-instruct: [[70000, 8.5], [100000, 5.0]]
+    sft-8k-writing: [[70000, 0.85], [100000, 0.5]]
+    sft-8k-general: [[70000, 9.9], [100000, 33.0]]
+    sft-8k-coding: [[70000, 0.9], [100000, 3.0]]
+    sft-8k-support: [[70000, 3.45], [100000, 11.5]]
+    sft-8k-search: [[70000, 0.75], [100000, 2.5]]
 train:
   micro_bs: 1
   grad_accum: 16         # 1 x 16 x 8192 = 131,072

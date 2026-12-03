@@ -13,9 +13,16 @@ model:
   seq_len: 2048
   rope_theta: 10000.0
 data:
+  # Classical only (no agentic in stage A, 2026-11-28). Shares within
+  # classical: human 15, reasoning 32, math 20, chat 22, instruct 10,
+  # writing 1 (user, 2026-11-28).
   sft_mix:
-    sft-classical-short: [[70000, 85], [100000, 50]]
-    sft-agentic-short: [[70000, 15], [100000, 50]]
+    sft-2k-human: 15.0
+    sft-2k-reasoning: 32.0
+    sft-2k-math: 20.0
+    sft-2k-chat: 22.0
+    sft-2k-instruct: 10.0
+    sft-2k-writing: 1.0
 train:
   micro_bs: 4
   grad_accum: 16         # 4 x 16 x 2048 = 131,072

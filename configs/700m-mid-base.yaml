@@ -31,6 +31,7 @@ data:
   heldout_seq_len: 2048  # same windows as pretraining: one comparable curve
   heldout_windows: 128
   shuffle_buffer: 20000
+  shuffle_buffer_tokens: 50000000   # arXiv: ~2.8k docs instead of 20k (RAM, resume re-read)
   doc_mask: true         # attend within a document; positions restart per doc
   # Pretraining side (token shares within it; normalized per step).
   mix:

@@ -55,6 +55,9 @@ class DataConfig:
     heldout_glob: List[str] = field(default_factory=lambda: ["data/heldout/*.jsonl"])
     text_key: str = "text"
     shuffle_buffer: int = 50000     # docs
+    # mixed stream: also cap each document source's buffer at ~this many
+    # tokens (chars/4), so long-document sources hold fewer docs. 0 = no cap
+    shuffle_buffer_tokens: int = 0
     num_workers: int = 0            # >0 shards files across workers
     heldout_windows: int = 256      # fixed eval set size (windows)
 

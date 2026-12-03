@@ -90,36 +90,170 @@ sources:
   nemotron-scientific-coding:
     description: NVIDIA Nemotron Scientific Coding, already a text parquet
     globs: ["data/raw/nemotron-scientific-coding/*.parquet"]
-  # ---- SFT sources (midtraining / post-training; docs/pipeline.md)
-  # jsonl rows {"messages": [{role, content, thinking?, tool_calls?}, ...],
-  # "mask_think"?: bool}, rendered by substrate/chat_format.py. A conversation
-  # longer than the stage's seq_len is dropped (and counted), so "short" sets
-  # only need to fit 2k-8k and "long" sets 16k. Human work and LLM traces can
-  # share a folder; the ~15/85 split is set by what goes into it.
-  sft-classical-short:
-    description: >-
-      Reasoning traces with short thinking (Q&A, explanation, math, science;
-      ~15% human-written, ~85% from concise frontier models), for the 2k and
-      8k stages
-    globs: ["data/sft/mid/classical-short/*.jsonl"]
+  # ---- SFT sources (midtraining / post-training; docs/pipeline.md, docs/sft-prep.md)
+  # jsonl rows {"messages": [{role, content, thinking?, tool_calls?, train?}],
+  # "tools"?: [...]}, rendered by substrate/chat_format.py; written by
+  # scripts/sftprep/stage3.py. One source per (context, category), so each
+  # category's share is a weight in the stage config, not a property of the
+  # pool. Folders hold conversations whose rendered length falls in that
+  # bucket only (mid/2k: <= 2,048; mid/8k: 2,049-8,192; mid/16k: 8,193-16,384;
+  # post: 16,385-32,768); a source reads its own bucket and every shorter one,
+  # so nothing is stored twice. ARC-AGI (classical/arc) is not used in
+  # midtraining (2026-11-28). Agentic computer use has no source until its
+  # data exists.
 
-  sft-agentic-short:
-    description: >-
-      Agent trajectories (tool calls, search, games, customer assistance,
-      robotics/planning) from models released from ~April 2026 on, short
-      thinking, re-rendered into the substrate tool format; 2k and 8k stages
-    globs: ["data/sft/mid/agentic-short/*.jsonl"]
+  sft-2k-human:
+    description: classical, human-written answers (Stack Exchange); no reasoning, empty think block masked; up to 2,048 tokens
+    globs: ["data/sft/mid/2k/human/*.jsonl"]
 
-  sft-classical-long:
-    description: Reasoning traces with long thinking (up to 16k tokens), stage C
-    globs: ["data/sft/mid/classical-long/*.jsonl"]
+  sft-2k-reasoning:
+    description: classical, reasoning traces, all domains; up to 2,048 tokens
+    globs: ["data/sft/mid/2k/reasoning/*.jsonl"]
 
-  sft-agentic-long:
-    description: Agent trajectories with long thinking / long loops (up to 16k), stage C
-    globs: ["data/sft/mid/agentic-long/*.jsonl"]
+  sft-2k-math:
+    description: classical, verified math solutions; up to 2,048 tokens
+    globs: ["data/sft/mid/2k/math/*.jsonl"]
 
-  sft-post:
-    description: >-
-      Post-training conversations: multi-turn chat, tool and search use, long
-      agentic loops up to 32k tokens
-    globs: ["data/sft/post/*.jsonl"]
+  sft-2k-chat:
+    description: classical, multi-turn chat; up to 2,048 tokens
+    globs: ["data/sft/mid/2k/chat/*.jsonl"]
+
+  sft-2k-instruct:
+    description: classical, instruction following with constraints, safety; up to 2,048 tokens
+    globs: ["data/sft/mid/2k/instruct/*.jsonl"]
+
+  sft-2k-writing:
+    description: classical, writing and editing; up to 2,048 tokens
+    globs: ["data/sft/mid/2k/writing/*.jsonl"]
+
+  sft-8k-human:
+    description: classical, human-written answers (Stack Exchange); no reasoning, empty think block masked; up to 8,192 tokens
+    globs: ["data/sft/mid/2k/human/*.jsonl", "data/sft/mid/8k/human/*.jsonl"]
+
+  sft-8k-reasoning:
+    description: classical, reasoning traces, all domains; up to 8,192 tokens
+    globs: ["data/sft/mid/2k/reasoning/*.jsonl", "data/sft/mid/8k/reasoning/*.jsonl"]
+
+  sft-8k-math:
+    description: classical, verified math solutions; up to 8,192 tokens
+    globs: ["data/sft/mid/2k/math/*.jsonl", "data/sft/mid/8k/math/*.jsonl"]
+
+  sft-8k-chat:
+    description: classical, multi-turn chat; up to 8,192 tokens
+    globs: ["data/sft/mid/2k/chat/*.jsonl", "data/sft/mid/8k/chat/*.jsonl"]
+
+  sft-8k-instruct:
+    description: classical, instruction following with constraints, safety; up to 8,192 tokens
+    globs: ["data/sft/mid/2k/instruct/*.jsonl", "data/sft/mid/8k/instruct/*.jsonl"]
+
+  sft-8k-writing:
+    description: classical, writing and editing; up to 8,192 tokens
+    globs: ["data/sft/mid/2k/writing/*.jsonl", "data/sft/mid/8k/writing/*.jsonl"]
+
+  sft-8k-general:
+    description: agentic, general tool use, office, finance, multi-tool; up to 8,192 tokens
+    globs: ["data/sft/mid/2k/general/*.jsonl", "data/sft/mid/8k/general/*.jsonl"]
+
+  sft-8k-assistant:
+    description: agentic, personal assistant; up to 8,192 tokens
+    globs: ["data/sft/mid/2k/assistant/*.jsonl", "data/sft/mid/8k/assistant/*.jsonl"]
+
+  sft-8k-coding:
+    description: agentic, coding agents (SWE, terminal), kept small; up to 8,192 tokens
+    globs: ["data/sft/mid/2k/coding/*.jsonl", "data/sft/mid/8k/coding/*.jsonl"]
+
+  sft-8k-support:
+    description: agentic, customer service, policy-bound agents; up to 8,192 tokens
+    globs: ["data/sft/mid/2k/support/*.jsonl", "data/sft/mid/8k/support/*.jsonl"]
+
+  sft-8k-search:
+    description: agentic, search and deep research; up to 8,192 tokens
+    globs: ["data/sft/mid/2k/search/*.jsonl", "data/sft/mid/8k/search/*.jsonl"]
+
+  sft-16k-human:
+    description: classical, human-written answers (Stack Exchange); no reasoning, empty think block masked; up to 16,384 tokens
+    globs: ["data/sft/mid/2k/human/*.jsonl", "data/sft/mid/8k/human/*.jsonl", "data/sft/mid/16k/human/*.jsonl"]
+
+  sft-16k-reasoning:
+    description: classical, reasoning traces, all domains; up to 16,384 tokens
+    globs: ["data/sft/mid/2k/reasoning/*.jsonl", "data/sft/mid/8k/reasoning/*.jsonl", "data/sft/mid/16k/reasoning/*.jsonl"]
+
+  sft-16k-math:
+    description: classical, verified math solutions; up to 16,384 tokens
+    globs: ["data/sft/mid/2k/math/*.jsonl", "data/sft/mid/8k/math/*.jsonl", "data/sft/mid/16k/math/*.jsonl"]
+
+  sft-16k-chat:
+    description: classical, multi-turn chat; up to 16,384 tokens
+    globs: ["data/sft/mid/2k/chat/*.jsonl", "data/sft/mid/8k/chat/*.jsonl", "data/sft/mid/16k/chat/*.jsonl"]
+
+  sft-16k-instruct:
+    description: classical, instruction following with constraints, safety; up to 16,384 tokens
+    globs: ["data/sft/mid/2k/instruct/*.jsonl", "data/sft/mid/8k/instruct/*.jsonl", "data/sft/mid/16k/instruct/*.jsonl"]
+
+  sft-16k-writing:
+    description: classical, writing and editing; up to 16,384 tokens
+    globs: ["data/sft/mid/2k/writing/*.jsonl", "data/sft/mid/8k/writing/*.jsonl", "data/sft/mid/16k/writing/*.jsonl"]
+
+  sft-16k-general:
+    description: agentic, general tool use, office, finance, multi-tool; up to 16,384 tokens
+    globs: ["data/sft/mid/2k/general/*.jsonl", "data/sft/mid/8k/general/*.jsonl", "data/sft/mid/16k/general/*.jsonl"]
+
+  sft-16k-assistant:
+    description: agentic, personal assistant; up to 16,384 tokens
+    globs: ["data/sft/mid/2k/assistant/*.jsonl", "data/sft/mid/8k/assistant/*.jsonl", "data/sft/mid/16k/assistant/*.jsonl"]
+
+  sft-16k-coding:
+    description: agentic, coding agents (SWE, terminal), kept small; up to 16,384 tokens
+    globs: ["data/sft/mid/2k/coding/*.jsonl", "data/sft/mid/8k/coding/*.jsonl", "data/sft/mid/16k/coding/*.jsonl"]
+
+  sft-16k-support:
+    description: agentic, customer service, policy-bound agents; up to 16,384 tokens
+    globs: ["data/sft/mid/2k/support/*.jsonl", "data/sft/mid/8k/support/*.jsonl", "data/sft/mid/16k/support/*.jsonl"]
+
+  sft-16k-search:
+    description: agentic, search and deep research; up to 16,384 tokens
+    globs: ["data/sft/mid/2k/search/*.jsonl", "data/sft/mid/8k/search/*.jsonl", "data/sft/mid/16k/search/*.jsonl"]
+
+  sft-post-human:
+    description: classical, human-written answers (Stack Exchange); no reasoning, empty think block masked; up to 32,768 tokens
+    globs: ["data/sft/mid/2k/human/*.jsonl", "data/sft/mid/8k/human/*.jsonl", "data/sft/mid/16k/human/*.jsonl", "data/sft/post/human/*.jsonl"]
+
+  sft-post-reasoning:
+    description: classical, reasoning traces, all domains; up to 32,768 tokens
+    globs: ["data/sft/mid/2k/reasoning/*.jsonl", "data/sft/mid/8k/reasoning/*.jsonl", "data/sft/mid/16k/reasoning/*.jsonl", "data/sft/post/reasoning/*.jsonl"]
+
+  sft-post-math:
+    description: classical, verified math solutions; up to 32,768 tokens
+    globs: ["data/sft/mid/2k/math/*.jsonl", "data/sft/mid/8k/math/*.jsonl", "data/sft/mid/16k/math/*.jsonl", "data/sft/post/math/*.jsonl"]
+
+  sft-post-chat:
+    description: classical, multi-turn chat; up to 32,768 tokens
+    globs: ["data/sft/mid/2k/chat/*.jsonl", "data/sft/mid/8k/chat/*.jsonl", "data/sft/mid/16k/chat/*.jsonl", "data/sft/post/chat/*.jsonl"]
+
+  sft-post-instruct:
+    description: classical, instruction following with constraints, safety; up to 32,768 tokens
+    globs: ["data/sft/mid/2k/instruct/*.jsonl", "data/sft/mid/8k/instruct/*.jsonl", "data/sft/mid/16k/instruct/*.jsonl", "data/sft/post/instruct/*.jsonl"]
+
+  sft-post-writing:
+    description: classical, writing and editing; up to 32,768 tokens
+    globs: ["data/sft/mid/2k/writing/*.jsonl", "data/sft/mid/8k/writing/*.jsonl", "data/sft/mid/16k/writing/*.jsonl", "data/sft/post/writing/*.jsonl"]
+
+  sft-post-general:
+    description: agentic, general tool use, office, finance, multi-tool; up to 32,768 tokens
+    globs: ["data/sft/mid/2k/general/*.jsonl", "data/sft/mid/8k/general/*.jsonl", "data/sft/mid/16k/general/*.jsonl", "data/sft/post/general/*.jsonl"]
+
+  sft-post-assistant:
+    description: agentic, personal assistant; up to 32,768 tokens
+    globs: ["data/sft/mid/2k/assistant/*.jsonl", "data/sft/mid/8k/assistant/*.jsonl", "data/sft/mid/16k/assistant/*.jsonl", "data/sft/post/assistant/*.jsonl"]
+
+  sft-post-coding:
+    description: agentic, coding agents (SWE, terminal), kept small; up to 32,768 tokens
+    globs: ["data/sft/mid/2k/coding/*.jsonl", "data/sft/mid/8k/coding/*.jsonl", "data/sft/mid/16k/coding/*.jsonl", "data/sft/post/coding/*.jsonl"]
+
+  sft-post-support:
+    description: agentic, customer service, policy-bound agents; up to 32,768 tokens
+    globs: ["data/sft/mid/2k/support/*.jsonl", "data/sft/mid/8k/support/*.jsonl", "data/sft/mid/16k/support/*.jsonl", "data/sft/post/support/*.jsonl"]
+
+  sft-post-search:
+    description: agentic, search and deep research; up to 32,768 tokens
+    globs: ["data/sft/mid/2k/search/*.jsonl", "data/sft/mid/8k/search/*.jsonl", "data/sft/mid/16k/search/*.jsonl", "data/sft/post/search/*.jsonl"]
