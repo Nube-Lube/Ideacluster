@@ -20,11 +20,13 @@ import numpy as np
 import torch
 
 import _bootstrap  # noqa: F401 - locates the substrate package
+from _lastargs import parse_with_resume
 
 from substrate.config import load_config
 from substrate.tokenizer import Tok
 from substrate.model import build_model, count_params
 from substrate.utils import find_run_ckpt
+from substrate.loopguard import add_guard_args, guard_from_args, guard_note
 
 
 def strip_prefix(sd):
@@ -138,17 +140,19 @@ def encode_prompt(tok, cfg, prompt, device):
     return torch.from_numpy(np.asarray(ids, dtype=np.int64)).unsqueeze(0).to(device)
 
 
-def run_generate(model, tok, cfg, prompt, args, info):
+def run_generate(model, tok, cfg, prompt, args, info, guard=None):
     t = encode_prompt(tok, cfg, prompt, info["device"])
     out = generate_safe(
         model, info, t, max_new_tokens=args.max_tokens, temperature=args.temperature,
         top_k=args.top_k, top_p=args.top_p, eos_id=tok.eos_id,
-        repetition_penalty=args.repetition_penalty)
+        repetition_penalty=args.repetition_penalty, guard=guard)
     gen_ids = torch.cat(out).view(-1).tolist() if out else []
     text = tok.decode(gen_ids) if gen_ids else ""
     print("-" * 64)
     print(f"{prompt}\u2550{text}")   # heavy line marks where the model takes over
     print("-" * 64)
+    if guard_note(guard):
+        print(f"[gen] {guard_note(guard)}")
     return gen_ids
 
 
@@ -197,7 +201,8 @@ def main():
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--selftest", action="store_true",
                     help="run the KV-cache-vs-full-forward check and exit")
-    args = ap.parse_args()
+    add_guard_args(ap)
+    args = parse_with_resume(ap, "generate")
 
     if args.seed is not None:
         torch.manual_seed(args.seed)
@@ -215,8 +220,9 @@ def main():
           f"top_p={args.top_p} rep_penalty={args.repetition_penalty} "
           f"max={args.max_tokens} tokens")
 
+    guard = guard_from_args(args, tok)
     if args.prompt is not None:
-        run_generate(model, tok, cfg, args.prompt, args, info)
+        run_generate(model, tok, cfg, args.prompt, args, info, guard)
         return
 
     print("[gen] interactive mode: type a prompt, empty line or 'q' to quit")
@@ -227,7 +233,7 @@ def main():
             break
         if not line or line.lower() in ("q", "quit", "exit"):
             break
-        run_generate(model, tok, cfg, line, args, info)
+        run_generate(model, tok, cfg, line, args, info, guard)
 
 
 if __name__ == "__main__":

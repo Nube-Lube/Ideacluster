@@ -1,11 +1,11 @@
-# Post-training, steps 100,000 -> 108,000 (docs/pipeline.md): light
-# behavioral refinement - multi-turn chat, tool calls, search use, long
-# agentic loops - at up to 32k context, with 10% of the pretraining mix
-# against forgetting. LR continues 1e-4 -> 0. RL follows with its own
-# optimizer (not in this trainer).
+# Post-training base, from step 100,000 (docs/pipeline.md): light behavioral
+# refinement - multi-turn chat, tool calls, search use, long agentic loops -
+# at up to 32k context, with 10% of the pretraining mix against forgetting.
+# RL follows with its own optimizer (not in this trainer).
 #
-#   python scripts/train.py --config configs/700m-post.yaml \
-#       --continue-from ckpts/sub700m-mid-c-0/sub700m-mid-c-0_step00100000.pt
+# Not run directly: two stages extend it and differ only in the LR line.
+#   configs/700m-post-a.yaml   constant 1e-4, to gauge the loss
+#   configs/700m-post-b.yaml   linear taper 1e-4 -> 0
 extends: 700m-mid-base.yaml
 name: sub700m-post
 model:

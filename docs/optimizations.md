@@ -242,6 +242,13 @@ Every stage's first step takes 1 – 1.5 minutes to compile.
 - **KV cache** in `SubstrateLM.generate`: append-style per-layer cache, so
   each new token costs one position, not the whole prefix. `generate.py
   --selftest` checks cached generation against the full forward.
+- **Loop guard cost** (`substrate/loopguard.py`, CPU bookkeeping only): 0.7 µs
+  per token with no repeats, 18 – 22 µs inside a loop (16,000 tokens). The GPU
+  work for changing a token's score is not included. Each reply also reads the
+  prompt ids back once.
+- **Generation speed ceiling** on a 5090 (1,792 GB/s, every weight read once
+  per token, 704.8M parameters): 636 tok/s in fp32, which is what the
+  checkpoints and `generate` use, 1,271 in bf16, 2,542 at 8 bits.
 - **Batched benchmark scoring** in `scripts/bench.py`: continuations are
   right-padded and scored in batches; results are identical to scoring one at
   a time (`scripts/test_bench.py`).

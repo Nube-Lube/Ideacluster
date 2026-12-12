@@ -1,0 +1,18 @@
+# Post-training A, steps 100,000 -> 104,000: constant LR 1e-4 at 32k context,
+# so the loss curve shows when the model stops improving at this LR. Data,
+# context and batch shape come from 700m-post.yaml and stay the same in B.
+#
+#   python scripts/train.py --config configs/700m-post-a.yaml \
+#       --continue-from ckpts/sub700m-mid-c-1/sub700m-mid-c-1_step00100000.pt
+#
+# Still improving at 104k? Raise `steps` below and re-run without
+# --continue-from: it resumes this run (the config hash covers only the model
+# and seq_len, and the LR stays flat past the last point, so nothing else
+# changes). Then start B from A's last checkpoint, with B's points moved.
+extends: 700m-post.yaml
+name: sub700m-post-a
+train:
+  steps: 104000
+  lr_points: [[100000, 1.0e-4]]   # flat for the whole stage
+  eval_every: 1000        # heldout (2k FineWeb windows): the forgetting signal
+  save_every: 1000        # B can start close to wherever the taper decision lands

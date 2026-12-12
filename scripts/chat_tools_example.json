@@ -1,18 +1,50 @@
+
 [
-  {"name": "get_weather",
-   "description": "Current weather for a city.",
-   "parameters": {"type": "object",
-                  "properties": {"city": {"type": "string", "description": "City name"},
-                                 "units": {"type": "string", "enum": ["metric", "imperial"]}},
-                  "required": ["city"]}},
-  {"name": "search",
-   "description": "Search the web. Returns a list of {title, url, snippet}.",
-   "parameters": {"type": "object",
-                  "properties": {"query": {"type": "string"}},
-                  "required": ["query"]}},
-  {"name": "calculator",
-   "description": "Evaluate an arithmetic expression exactly.",
-   "parameters": {"type": "object",
-                  "properties": {"expression": {"type": "string"}},
-                  "required": ["expression"]}}
+  {
+    "name": "search",
+    "description": "Search the web for information matching a query. Returns up to 10 results, each containing title, url, and snippet. Use this tool when external or current information is needed.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "The search query."
+        }
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "calculator",
+    "description": "Evaluate a mathematical expression and return its numeric result. Use for arithmetic and calculations.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "expression": {
+          "type": "string",
+          "description": "A valid mathematical expression, such as 64 * 88."
+        }
+      },
+      "required": ["expression"]
+    }
+  },
+  {
+    "name": "get_weather",
+    "description": "Retrieve current weather conditions and today's forecast for a specified city. Supports imperial and metric units.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "city": {
+          "type": "string",
+          "description": "City name to retrieve weather for."
+        },
+        "units": {
+          "type": "string",
+          "enum": ["imperial", "metric"],
+          "description": "Temperature and measurement system."
+        }
+      },
+      "required": ["city", "units"]
+    }
+  }
 ]

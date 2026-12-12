@@ -25,7 +25,8 @@ each decision. Agreed on 2026-11-26. One step is always 131,072 tokens.
 | 72.5k – 76k | midtraining: plateau | 0.46B | 1e-3 | 60/40 → 56/44 | 8k | 1M |
 | 76k – 85k | midtraining: decay, short thinking | 1.18B | 1e-3 → 6.6e-4 | 56/44 → 46/54 | 8k | 1M |
 | 85k – 100k | midtraining: decay, long thinking | 1.97B | 6.6e-4 → 1e-4 | 46/54 → 30/70 | 16k | 1M |
-| 100k – 108k | post-training | 1.05B | 1e-4 → 0 | 10 / 90 | up to 32k | 1M |
+| 100k – 103k | post-training A | 0.39B | 1e-4 flat (cut at 103k: loss flat from ~101.5k) | 10 / 90 | up to 32k | 1M |
+| 103k – 108k | post-training B | 0.66B | 1e-4 → 0 | 10 / 90 | up to 32k | 1M |
 | after 108k | RL (GRPO) | budgeted in GPU-hours | about 1e-6, own optimizer | rollouts only | 8k – 32k | 1M |
 
 Total trained tokens: about 14.2B (9.17B pretraining, 3.93B midtraining,
@@ -204,6 +205,36 @@ Agent trajectories from other harnesses are re-rendered into this one format.
 - **Contamination:** RL and SFT problems are deduplicated against every
   benchmark test set.
 
+## Sampling: the loop guard
+Small models trained on a bigger model's reasoning tend to repeat themselves.
+`substrate/loopguard.py` adds two controls to `chat.py` and `generate.py`.
+Both are off by default, and training never uses them.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--dry` | 0 (off; try 0.8) | lowers the score of a token that would continue an exact copy |
+| `--dry-allowed` | 24 | copied tokens that are free |
+| `--dry-base` | 1.75 | penalty growth per extra copied token (capped at 30) |
+| `--max-think` | 0 (off) | forces `<|/think|>` after this many reasoning tokens |
+
+```
+python scripts/chat.py --config configs/700m-mid-c.yaml --run 1 --tools scripts/chat_tools_example.json --temperature 0.7 --max-new 2048 --dry 0.8 --max-think 1024
+```
+
+- **What counts as a copy:** only text written in the current reply. Quoting
+  the user or a tool result is free. Each special token starts a new section,
+  so an answer may reuse what the reasoning drafted.
+- **Never penalized:** special tokens and tool-call arguments.
+- **No breaker characters.** Other DRY versions reset on newlines, quotes and
+  so on, which lets loops containing them survive (arXiv 2610.24715).
+- **Limits:** it stops exact copies, not going in circles with new words, and
+  it does not catch the same tool call made again and again. The lasting fix
+  is training.
+- **Why not `--repetition-penalty`:** it hits every token already in the
+  context, including `<|end|>`, so it can make stopping harder.
+- The default numbers are guesses and have not been tuned on this model.
+- Tests: `python scripts/test_loopguard.py`.
+
 ## Running it
 
 | Stage | Config | Start from |
@@ -212,7 +243,8 @@ Agent trajectories from other harnesses are re-rendered into this one format.
 | midtraining A (2k) | `configs/700m-mid-a.yaml` | `ckpts/sub700m-0/sub700m-0_step00070000.pt` |
 | midtraining B (8k) | `configs/700m-mid-b.yaml` | `ckpts/sub700m-mid-a-0/sub700m-mid-a-0_step00071500.pt` |
 | midtraining C (16k) | `configs/700m-mid-c.yaml` | `ckpts/sub700m-mid-b-0/sub700m-mid-b-0_step00085000.pt` |
-| post-training (32k) | `configs/700m-post.yaml` | `ckpts/sub700m-mid-c-0/sub700m-mid-c-0_step00100000.pt` |
+| post-training A (32k, constant 1e-4) | `configs/700m-post-a.yaml` | `ckpts/sub700m-mid-c-1/sub700m-mid-c-1_step00100000.pt` |
+| post-training B (32k, taper to 0) | `configs/700m-post-b.yaml` | `ckpts/sub700m-post-a-0/sub700m-post-a-0_step00103000.pt` (A's final checkpoint) |
 
 Each stage after pretraining:
 

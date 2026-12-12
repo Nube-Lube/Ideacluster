@@ -1,0 +1,18 @@
+# Post-training B, steps 103,000 -> 108,000: linear taper 1e-4 -> 0, from
+# where A stopped (A was cut at 103,000 when its loss went flat, user
+# 2026-12-06). Same data, context and batch shape as A (700m-post.yaml),
+# so every source continues from A's read positions.
+#
+#   python scripts/train.py --config configs/700m-post-b.yaml #       --continue-from ckpts/sub700m-post-a-0/sub700m-post-a-0_step00103000.pt
+#
+# If A's final step changes, move all three numbers: the first point to A's
+# final step, the second and `steps` to where the taper should end. (A first
+# point later than A's final step would hold 1e-4 a little longer; one EARLIER
+# than it would make the LR jump down at the start of B.)
+extends: 700m-post.yaml
+name: sub700m-post-b
+train:
+  steps: 108000
+  lr_points: [[103000, 1.0e-4], [108000, 0.0]]
+  eval_every: 1000
+  save_every: 1000
