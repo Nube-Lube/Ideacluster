@@ -239,16 +239,27 @@ Every stage's first step takes 1 – 1.5 minutes to compile.
 
 ## Inference and evaluation
 
-- **KV cache** in `SubstrateLM.generate`: append-style per-layer cache, so
-  each new token costs one position, not the whole prefix. `generate.py
-  --selftest` checks cached generation against the full forward.
+- **Static KV cache + CUDA-graph decode** in `SubstrateLM.generate` and
+  `SubstrateLM.generate_batch`: preallocated `[B, n_kv_heads, max_len, head_dim]`
+  buffers (`StaticKVCache`), a shared RoPE table (`get_rope_table`), grouped-head
+  GQA (`[B, n_kv_heads, n_rep, head_dim]`, avoiding `repeat_interleave` of K/V),
+  and bucketed CUDA graphs (`256, 512, ..., max_len`) under `EFFICIENT_ATTENTION`.
+  cuDNN's incremental `L=1` decode re-plans per KV length (`3.0 tok/s` eager on
+  bf16), whereas grouped GQA + CUDA graphs hit **~133 – 168 tok/s** end-to-end
+  in `chat.py` (with `--dry`, warm graph; up to **254 tok/s** pure decode at
+  `kv_cap=512`), **1,716 agg tok/s** at `N=16`, and **2,978 agg tok/s** at
+  `N=27` (`max_new=512`, early EOS retirement). `N=28` fits up to `16,384` KV
+  (`29.47 GiB` peak reserved under the 95% cap, `738 agg tok/s` at full `16,384`
+  KV). `generate.py` and `chat.py` default to `bf16` on CUDA (`--fp32` opts out)
+  and fall back to `fp32` CPU on OOM. `scripts/test_generate.py` and
+  `generate.py --selftest` verify parity against full forward.
 - **Loop guard cost** (`substrate/loopguard.py`, CPU bookkeeping only): 0.7 µs
   per token with no repeats, 18 – 22 µs inside a loop (16,000 tokens). The GPU
   work for changing a token's score is not included. Each reply also reads the
   prompt ids back once.
 - **Generation speed ceiling** on a 5090 (1,792 GB/s, every weight read once
-  per token, 704.8M parameters): 636 tok/s in fp32, which is what the
-  checkpoints and `generate` use, 1,271 in bf16, 2,542 at 8 bits.
+  per token, 704.8M parameters): 636 tok/s in fp32, 1,271 in bf16 (used by
+  `generate.py` and `chat.py` on CUDA), 2,542 at 8 bits.
 - **Batched benchmark scoring** in `scripts/bench.py`: continuations are
   right-padded and scored in batches; results are identical to scoring one at
   a time (`scripts/test_bench.py`).

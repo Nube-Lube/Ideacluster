@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 
 import numpy as np
 import torch
@@ -265,6 +266,8 @@ def main() -> int:
                     help="penalize tokens already in prompt/reply (1.0 = off)")
     ap.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
                     help="auto = GPU if the model fits in free VRAM, else CPU + RAM")
+    ap.add_argument("--fp32", action="store_true",
+                    help="keep weights in fp32 on CUDA instead of bf16")
     add_guard_args(ap)
     args = parse_with_resume(ap, "chat")
     if os.name == "nt":
@@ -290,7 +293,7 @@ def main() -> int:
         "qwen": "qwen (<|im_start|>user ... <|im_start|>assistant), stop <|im_end|>",
         None: "User:/Assistant:, stop <eos>, single turn",
     }
-    print(f"[chat] {info['path']} (step {info['step']}, {device}, "
+    print(f"[chat] {info['path']} (step {info['step']}, {device}/{info['dtype']}, "
           f"context {seq_len})  template: {tmpls[chat_fmt]}")
     if sess and args.max_new >= seq_len:
         print(f"[chat] warning: --max-new {args.max_new} >= context {seq_len}; "
@@ -347,10 +350,16 @@ def main() -> int:
             print(f"[chat] message too long for the {seq_len}-token context "
                   f"with max-new {args.max_new}; shorten it, lower --max-new, or raise --seq-len")
             continue
+        t0 = time.perf_counter()
         gen = _sample(model, ids, args, info, sess.end_id, guard)
+        if info["device"] == "cuda":
+            torch.cuda.synchronize()
+        dt = time.perf_counter() - t0
         sess.commit(gen)
         reply = sess.show(gen, args.hide_think)
         print(f"Bot> {reply if reply else '(empty turn)'}")
+        if gen and dt > 0:
+            print(f"{DIM}[chat] {len(gen)} tok in {dt:.2f}s ({len(gen)/dt:.0f} tok/s){RESET}")
         if not gen or gen[-1] != sess.end_id:
             print(f"{DIM}[chat] hit --max-new {args.max_new} before {sess.end_name}{RESET}")
         if guard_note(guard):

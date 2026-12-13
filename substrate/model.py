@@ -48,6 +48,21 @@ def rope_cos_sin(total_len: int, head_dim: int, theta: float, device, dtype,
     return cos.to(dtype), sin.to(dtype)
 
 
+_ROPE_CACHE: dict = {}
+
+
+def get_rope_table(min_len: int, head_dim: int, theta: float, device, dtype,
+                   style: str = "interleaved"):
+    """Cached [L, head_dim] RoPE cos/sin table shared across layers."""
+    key = (head_dim, float(theta), style, str(device), dtype)
+    entry = _ROPE_CACHE.get(key)
+    if entry is None or entry[0].shape[0] < min_len:
+        alloc = max(min_len, entry[0].shape[0] * 2 if entry is not None else min_len)
+        entry = rope_cos_sin(alloc, head_dim, theta, device, dtype, style)
+        _ROPE_CACHE[key] = entry
+    return entry
+
+
 def _rotate_half(x):
     """Interleaved pairs: (x0,x1), (x2,x3), ..."""
     x1, x2 = x[..., ::2], x[..., 1::2]
@@ -186,8 +201,57 @@ def set_attn_backend(name: str):
         return None
 
 
+class StaticKVCache:
+    """Preallocated per-model KV buffers for fast incremental/batched decoding.
+
+    Buffers have shape [max_batch, n_kv_heads, max_len, head_dim] per layer.
+    Active sequences occupy rows [0:n_active]; finished sequences can be retired
+    in-place via swap_drop() so decoding shrinks as rollouts finish.
+    """
+
+    def __init__(self, n_layers: int, max_batch: int, n_kv_heads: int,
+                 max_len: int, head_dim: int, device, dtype):
+        self.max_batch = int(max_batch)
+        self.n_active = int(max_batch)
+        self.max_len = int(max_len)
+        self.cur_len = 0
+        self.k = [torch.zeros((max_batch, n_kv_heads, max_len, head_dim),
+                              device=device, dtype=dtype) for _ in range(n_layers)]
+        self.v = [torch.zeros((max_batch, n_kv_heads, max_len, head_dim),
+                              device=device, dtype=dtype) for _ in range(n_layers)]
+
+    def layer(self, idx: int):
+        return _LayerKV(self, idx)
+
+    def broadcast_from_first(self, n: int, length: int):
+        """Copy row 0's [0:length] KV prefix into rows 1..n-1."""
+        assert n <= self.max_batch and length <= self.max_len
+        for kb, vb in zip(self.k, self.v):
+            kb[1:n, :, :length, :].copy_(kb[0:1, :, :length, :].expand(n - 1, -1, -1, -1))
+            vb[1:n, :, :length, :].copy_(vb[0:1, :, :length, :].expand(n - 1, -1, -1, -1))
+        self.n_active = n
+        self.cur_len = length
+
+    def swap_row(self, dst: int, src: int):
+        """Move active row `src` into `dst` up to cur_len."""
+        if dst == src:
+            return
+        L = self.cur_len
+        for kb, vb in zip(self.k, self.v):
+            kb[dst, :, :L, :].copy_(kb[src, :, :L, :])
+            vb[dst, :, :L, :].copy_(vb[src, :, :L, :])
+
+
+class _LayerKV:
+    __slots__ = ("cache", "idx")
+
+    def __init__(self, cache: StaticKVCache, idx: int):
+        self.cache = cache
+        self.idx = idx
+
+
 class Attention(nn.Module):
-    """GQA attention with optional append-style KV cache."""
+    """GQA attention with optional append-style or static KV cache."""
 
     def __init__(self, d_model: int, n_heads: int, n_kv_heads: int,
                  rope_theta: float, use_rope: bool = True,
@@ -238,11 +302,11 @@ class Attention(nn.Module):
                                           q.dtype, self.rope_style)
             q, k = apply_rope(q, k, cos, sin, self.rope_style)
         elif self.use_rope:
-            cos, sin = rope_cos_sin(pos_offset + x.shape[1], self.head_dim,
-                                    self.rope_theta, x.device, q.dtype,
-                                    self.rope_style)
-            cos = cos[pos_offset:pos_offset + x.shape[1]]
-            sin = sin[pos_offset:pos_offset + x.shape[1]]
+            end = pos_offset + x.shape[1]
+            cos, sin = get_rope_table(end, self.head_dim, self.rope_theta,
+                                      x.device, q.dtype, self.rope_style)
+            cos = cos[pos_offset:end]
+            sin = sin[pos_offset:end]
             q, k = apply_rope(q, k, cos, sin, self.rope_style)
 
         if attn_mask is not None:
@@ -257,7 +321,23 @@ class Attention(nn.Module):
             y = y.transpose(1, 2).reshape(x.shape[0], x.shape[1], -1)
             return self.wo(y)
 
-        if kv_cache is not None:
+        if isinstance(kv_cache, _LayerKV):
+            B, L = x.shape[0], x.shape[1]
+            end = pos_offset + L
+            kb = kv_cache.cache.k[kv_cache.idx]
+            vb = kv_cache.cache.v[kv_cache.idx]
+            kb[:B, :, pos_offset:end, :].copy_(k)
+            vb[:B, :, pos_offset:end, :].copy_(v)
+            k = kb[:B, :, :end, :]
+            v = vb[:B, :, :end, :]
+            if L == 1 and x.device.type == "cuda":
+                from torch.nn.attention import SDPBackend, sdpa_kernel
+                qg = q.view(B, self.n_kv_heads, self.n_rep, self.head_dim)
+                with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+                    y = F.scaled_dot_product_attention(qg, k, v, is_causal=False)
+                y = y.reshape(B, 1, self.n_heads * self.head_dim)
+                return self.wo(y)
+        elif kv_cache is not None:
             if len(kv_cache) == 2:  # [k_hist, v_hist]
                 k = torch.cat([kv_cache[0], k], dim=2)
                 v = torch.cat([kv_cache[1], v], dim=2)
@@ -303,6 +383,122 @@ class Block(nn.Module):
         return h + self.ffn(self.ffn_norm(h), h, return_stats=False)
 
 
+class _DecodeGraphRunner:
+    """CUDA-graph-accelerated 1-token decode over a persistent StaticKVCache.
+
+    Uses bucketed KV capacities (256, 512, ..., max_len) and grouped-head GQA
+    so cuDNN never recompiles plans per token and Python dispatch overhead drops
+    to a single graph replay per decode step.
+    """
+
+    def __init__(self, model: "SubstrateLM", max_batch: int, max_len: int,
+                 device: torch.device, kv_dtype: torch.dtype):
+        self.model = model
+        self.max_batch = int(max_batch)
+        self.max_len = int(max_len)
+        self.device = device
+        self.dtype = kv_dtype
+        self.weight_dtype = model.tok_emb.weight.dtype
+        self.kv = model.alloc_kv_cache(max_batch, max_len, device=device)
+        head_dim = model.blocks[0].attn.head_dim
+        self.cos_t, self.sin_t = (
+            get_rope_table(max_len, head_dim, model.m.rope_theta,
+                           device, kv_dtype, model.m.rope_style)
+            if any(b.use_rope for b in model.blocks) else (None, None)
+        )
+        self.kv_buckets = sorted({b for b in (256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
+                                  if b < max_len} | {max_len})
+        self.batch_buckets = sorted({b for b in (1, 2, 4, 8, 12, 16, 20, 24)
+                                     if b < max_batch} | {max_batch})
+        self.tok_in = torch.zeros((max_batch, 1), dtype=torch.long, device=device)
+        self.pos_idx = torch.zeros((1,), dtype=torch.long, device=device)
+        self.mask_full = torch.zeros((1, 1, 1, max_len), dtype=kv_dtype, device=device)
+        self.logits_full = torch.empty((max_batch, 1, model.m.vocab_size),
+                                       dtype=kv_dtype, device=device)
+        self.pool = torch.cuda.graph_pool_handle()
+        self.graphs: dict = {}
+
+    def prepare(self, L0: int):
+        self.mask_full[..., :L0] = 0.0
+        if L0 < self.max_len:
+            self.mask_full[..., L0:] = float("-inf")
+
+    def _bucket(self, val: int, choices: list) -> int:
+        for c in choices:
+            if c >= val:
+                return c
+        return choices[-1]
+
+    def _capture(self, batch_b: int, kv_cap: int):
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        m = self.model
+        H_q = m.m.n_heads
+        H_kv = m.m.n_kv_heads
+        n_rep = H_q // H_kv
+        D = m.blocks[0].attn.head_dim
+        tok_in = self.tok_in[:batch_b]
+        pos_idx = self.pos_idx
+        mask_buf = self.mask_full[:, :, :, :kv_cap]
+        logits_out = self.logits_full[:batch_b]
+        kb = [k[:batch_b, :, :kv_cap, :] for k in self.kv.k]
+        vb = [v[:batch_b, :, :kv_cap, :] for v in self.kv.v]
+        use_amp = self.dtype != self.weight_dtype
+
+        def step_fn():
+            with torch.autocast("cuda", dtype=self.dtype, enabled=use_amp):
+                h = m.tok_emb(tok_in)
+                if self.cos_t is not None:
+                    c = self.cos_t[pos_idx].unsqueeze(1)
+                    s = self.sin_t[pos_idx].unsqueeze(1)
+                for i, blk in enumerate(m.blocks):
+                    attn = blk.attn
+                    hn = blk.attn_norm(h)
+                    q1 = attn._split(attn.wq(hn), H_q)
+                    k1 = attn._split(attn.wk(hn), H_kv)
+                    v1 = attn._split(attn.wv(hn), H_kv)
+                    if attn.q_norm is not None:
+                        q1, k1 = attn.q_norm(q1), attn.k_norm(k1)
+                    if attn.use_rope:
+                        q1, k1 = apply_rope(q1, k1, c, s, attn.rope_style)
+                    kb[i].index_copy_(2, pos_idx, k1)
+                    vb[i].index_copy_(2, pos_idx, v1)
+                    qg = q1.view(batch_b, H_kv, n_rep, D)
+                    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+                        y = F.scaled_dot_product_attention(
+                            qg, kb[i], vb[i], attn_mask=mask_buf, is_causal=False
+                        )
+                    y = y.reshape(batch_b, 1, H_q * D)
+                    h = h + attn.wo(y)
+                    h = h + blk.ffn(blk.ffn_norm(h), h, return_stats=False)
+                logits_out.copy_(m.lm_head(m.final_norm(h)))
+
+        st = torch.cuda.Stream()
+        st.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(st):
+            for _ in range(2):
+                step_fn()
+        torch.cuda.current_stream().wait_stream(st)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, pool=self.pool):
+            step_fn()
+        self.graphs[(batch_b, kv_cap)] = g
+        return g
+
+    def step(self, tok_ids: torch.Tensor, pos_offset: int) -> torch.Tensor:
+        B = tok_ids.shape[0]
+        batch_b = self._bucket(B, self.batch_buckets)
+        kv_cap = self._bucket(pos_offset + 1, self.kv_buckets)
+        self.tok_in[:B].copy_(tok_ids)
+        self.pos_idx.fill_(pos_offset)
+        self.mask_full[0, 0, 0, pos_offset] = 0.0
+        g = self.graphs.get((batch_b, kv_cap))
+        if g is None:
+            g = self._capture(batch_b, kv_cap)
+        g.replay()
+        return self.logits_full[:B]
+
+
 class SubstrateLM(nn.Module):
     def __init__(self, m: ModelConfig, native_gqa: bool = False):
         super().__init__()
@@ -342,8 +538,10 @@ class SubstrateLM(nn.Module):
         training. Both None = the original packed-causal path, unchanged."""
         h = self.tok_emb(ids)
         if pos is None and attn_mask is None:
+            is_static = isinstance(kv_caches, StaticKVCache)
             for i, blk in enumerate(self.blocks):
-                cache = kv_caches[i] if kv_caches is not None else None
+                cache = (kv_caches.layer(i) if is_static
+                         else (kv_caches[i] if kv_caches is not None else None))
                 if self._ckpt(i):
                     h = checkpoint(blk, h, pos_offset, cache, use_reentrant=False)
                 else:
@@ -367,24 +565,87 @@ class SubstrateLM(nn.Module):
             all_stats.append(stats)
         return self.lm_head(self.final_norm(h)), all_stats
 
+    def _kv_dtype(self, device):
+        if device.type == "cuda" and torch.is_autocast_enabled("cuda"):
+            return torch.get_autocast_dtype("cuda")
+        return self.tok_emb.weight.dtype
+
+    def alloc_kv_cache(self, max_batch: int, max_len: int, device=None) -> StaticKVCache:
+        dev = torch.device(device) if device is not None else self.tok_emb.weight.device
+        head_dim = self.blocks[0].attn.head_dim
+        return StaticKVCache(
+            n_layers=len(self.blocks),
+            max_batch=max_batch,
+            n_kv_heads=self.m.n_kv_heads,
+            max_len=max_len,
+            head_dim=head_dim,
+            device=dev,
+            dtype=self._kv_dtype(dev),
+        )
+
+    def _decode_step(self, tok_ids, pos_offset: int, kv: StaticKVCache):
+        return self.forward(tok_ids, pos_offset=pos_offset, kv_caches=kv)
+
+    def clear_decode_cache(self):
+        self._decode_runner = None
+        self._batch_runner = None
+
+    def _get_runner(self, max_batch: int, need_len: int, device: torch.device,
+                    is_batch: bool = False) -> _DecodeGraphRunner:
+        attr = "_batch_runner" if is_batch else "_decode_runner"
+        kv_dtype = self._kv_dtype(device)
+        runner = getattr(self, attr, None)
+        if (runner is not None and runner.device == device and runner.dtype == kv_dtype
+                and runner.weight_dtype == self.tok_emb.weight.dtype
+                and runner.max_batch >= max_batch and runner.max_len >= need_len):
+            return runner
+        # Release old graphs/KV before allocating larger buffers
+        setattr(self, attr, None)
+        alloc_len = need_len if is_batch else max(need_len, min(self.m.seq_len, 2048))
+        if not is_batch and need_len > 2048 and need_len <= self.m.seq_len:
+            alloc_len = min(self.m.seq_len, max(need_len, 4096))
+        runner = _DecodeGraphRunner(self, max_batch, alloc_len, device, kv_dtype)
+        setattr(self, attr, runner)
+        return runner
+
     @torch.no_grad()
     def generate(self, ids, max_new_tokens: int, temperature=0.8, top_k=0,
                  top_p=0.0, eos_id: Optional[int] = None,
-                 repetition_penalty: float = 1.0, guard=None):
-        """Sampling with per-layer KV cache. ids: [1, L] on model device.
+                 repetition_penalty: float = 1.0, guard=None,
+                 decode_fn=None, use_cudagraph: bool = True):
+        """Sampling with static preallocated KV cache (CUDA-graphed on CUDA).
 
+        ids: [1, L] on model device.
         repetition_penalty > 1 discourages every token already present in the
         prompt or the generated text (CTRL / HF style: positive logits are
         divided by it, negative ones multiplied). 1.0 = off.
 
-        guard: optional loopguard.LoopGuard (DRY penalty, think limit)."""
-        kv = [[] for _ in self.blocks]
-        logits = self.forward(ids, pos_offset=0, kv_caches=kv)
+        guard: optional loopguard.LoopGuard (DRY penalty, think limit).
+        decode_fn: optional compiled wrapper around self._decode_step."""
+        if max_new_tokens <= 0:
+            return []
         L0 = ids.shape[1]
+        need_len = L0 + max_new_tokens
+        use_graph = (use_cudagraph and decode_fn is None and ids.device.type == "cuda"
+                     and max_new_tokens >= 4)
+        if use_graph:
+            runner = self._get_runner(ids.shape[0], need_len, ids.device, is_batch=False)
+            kv = runner.kv
+            runner.prepare(L0)
+            step_fn = lambda tok, pos, _kv: runner.step(tok, pos)
+        else:
+            kv = self.alloc_kv_cache(ids.shape[0], need_len, device=ids.device)
+            if any(b.use_rope for b in self.blocks):
+                get_rope_table(need_len, self.blocks[0].attn.head_dim,
+                               self.m.rope_theta, ids.device, self._kv_dtype(ids.device),
+                               self.m.rope_style)
+            step_fn = decode_fn if decode_fn is not None else self._decode_step
+
+        logits = self.forward(ids, pos_offset=0, kv_caches=kv)
         seen = None
         if repetition_penalty and repetition_penalty != 1.0:
-            seen = torch.zeros(logits.size(-1), dtype=torch.bool, device=logits.device)
-            seen[ids.view(-1)] = True
+            seen = torch.zeros((1, logits.size(-1)), dtype=torch.bool, device=logits.device)
+            seen[0, ids.view(-1)] = True
         if guard is not None:
             guard.start(ids.view(-1).tolist())
         out = []
@@ -402,39 +663,162 @@ class SubstrateLM(nn.Module):
                 nxt = torch.full((1, 1), forced, dtype=torch.long, device=row.device)
             out.append(nxt)
             if seen is not None:
-                seen[nxt.view(-1)] = True
+                seen[0, nxt.view(-1)] = True
             if guard is not None or eos_id is not None:
                 tid = nxt.item()
                 if guard is not None:
                     guard.push(tid)
                 if eos_id is not None and tid == eos_id:
                     break
-            logits = self.forward(nxt.view(1, 1), pos_offset=L0 + step, kv_caches=kv)
+            if step + 1 < max_new_tokens:
+                logits = step_fn(nxt.view(1, 1), L0 + step, kv)
         return out
+
+    @torch.no_grad()
+    def generate_batch(self, ids, max_new_tokens: int,
+                       num_return_sequences: int = 1,
+                       temperature: float = 0.8, top_k: int = 0,
+                       top_p: float = 0.0, eos_id: Optional[int] = None,
+                       repetition_penalty: float = 1.0,
+                       retire_finished: bool = True,
+                       decode_fn=None, use_cudagraph: bool = True):
+        """Batched sampling with static KV cache and early retirement of finished rows.
+
+        ids: [1, L0] (replicated `num_return_sequences` times after single prefill)
+             or [B, L0] (where num_return_sequences == 1).
+        Returns {"sequences": List[List[int]], "eos_reached": List[bool], "lengths": List[int]}.
+        """
+        B_in, L0 = ids.shape
+        if B_in == 1 and num_return_sequences > 1:
+            N = int(num_return_sequences)
+            single_prefill = True
+        else:
+            if num_return_sequences != 1:
+                ids = ids.repeat_interleave(num_return_sequences, dim=0)
+            N = ids.shape[0]
+            single_prefill = False
+
+        if max_new_tokens <= 0:
+            return {"sequences": [[] for _ in range(N)],
+                    "eos_reached": [False] * N, "lengths": [0] * N}
+
+        need_len = L0 + max_new_tokens
+        use_graph = (use_cudagraph and decode_fn is None and ids.device.type == "cuda"
+                     and max_new_tokens >= 4)
+        if use_graph:
+            runner = self._get_runner(N, need_len, ids.device, is_batch=True)
+            kv = runner.kv
+            runner.prepare(L0)
+            step_fn = lambda tok, pos, _kv: runner.step(tok, pos)
+        else:
+            kv = self.alloc_kv_cache(N, need_len, device=ids.device)
+            if any(b.use_rope for b in self.blocks):
+                get_rope_table(need_len, self.blocks[0].attn.head_dim,
+                               self.m.rope_theta, ids.device, self._kv_dtype(ids.device),
+                               self.m.rope_style)
+            step_fn = decode_fn if decode_fn is not None else self._decode_step
+
+        if single_prefill:
+            logits1 = self.forward(ids, pos_offset=0, kv_caches=kv)
+            kv.broadcast_from_first(N, L0)
+            logits = logits1[:, -1:].expand(N, 1, -1)
+        else:
+            logits = self.forward(ids, pos_offset=0, kv_caches=kv)
+            kv.cur_len = L0
+
+        seen = None
+        if repetition_penalty and repetition_penalty != 1.0:
+            seen = torch.zeros((N, logits.size(-1)), dtype=torch.bool, device=logits.device)
+            if single_prefill:
+                seen[:, ids.view(-1)] = True
+            else:
+                seen.scatter_(1, ids, True)
+
+        results: List[List[int]] = [[] for _ in range(N)]
+        eos_reached = [False] * N
+        slot_to_orig = list(range(N))
+        active_n = N
+        for step in range(max_new_tokens):
+            row = logits[:, -1]
+            if seen is not None:
+                row = apply_repetition_penalty(row, seen[:active_n], repetition_penalty)
+            nxt = sample_token(row, temperature, top_k, top_p)  # [active_n, 1]
+            if seen is not None:
+                seen[:active_n].scatter_(1, nxt, True)
+
+            tids = nxt.squeeze(1).tolist()
+            kv.cur_len = L0 + step + 1
+            dead_slots = []
+            for s, tid in enumerate(tids):
+                orig = slot_to_orig[s]
+                if eos_reached[orig]:
+                    continue
+                results[orig].append(tid)
+                if eos_id is not None and tid == eos_id:
+                    eos_reached[orig] = True
+                    dead_slots.append(s)
+
+            if retire_finished and dead_slots:
+                for s in reversed(dead_slots):
+                    last = active_n - 1
+                    if s != last:
+                        kv.swap_row(s, last)
+                        if seen is not None:
+                            seen[s].copy_(seen[last])
+                        slot_to_orig[s] = slot_to_orig[last]
+                    active_n -= 1
+                if active_n == 0:
+                    break
+                nxt = torch.tensor(
+                    [results[slot_to_orig[s]][-1] for s in range(active_n)],
+                    dtype=torch.long, device=ids.device,
+                ).unsqueeze(1)
+            elif not retire_finished and eos_id is not None and all(eos_reached):
+                break
+
+            if step + 1 < max_new_tokens:
+                logits = step_fn(nxt.view(active_n, 1), L0 + step, kv)
+
+        return {
+            "sequences": results,
+            "eos_reached": eos_reached,
+            "lengths": [len(s) for s in results],
+        }
 
 
 def apply_repetition_penalty(logits_row, seen, penalty: float):
-    """logits_row: [1, V]; seen: [V] bool mask of tokens already in context."""
+    """logits_row: [B, V]; seen: [B, V] or [V] bool mask of tokens already in context."""
     row = logits_row.float().clone()
-    sel = row[:, seen]
-    row[:, seen] = torch.where(sel > 0, sel / penalty, sel * penalty)
+    if seen.dim() == 1:
+        sel = row[:, seen]
+        row[:, seen] = torch.where(sel > 0, sel / penalty, sel * penalty)
+    else:
+        sel = row[seen]
+        row[seen] = torch.where(sel > 0, sel / penalty, sel * penalty)
     return row
 
 
 def sample_token(logits_row, temperature, top_k, top_p):
-    """logits_row: [1, V] -> [1,1] long"""
+    """logits_row: [B, V] -> [B, 1] long."""
     if temperature <= 0:
         return torch.argmax(logits_row, dim=-1, keepdim=True)
-    logits = logits_row / temperature
+    logits = logits_row.float() / temperature
     if top_k and top_k > 0:
-        kth = torch.topk(logits, min(top_k, logits.size(-1)))[0][..., -1, None]
-        logits = logits.masked_fill(logits < kth, float("-inf"))
+        k = min(int(top_k), logits.size(-1))
+        top_vals, top_idx = torch.topk(logits, k, dim=-1)
+        if top_p and 0 < top_p < 1.0:
+            probs = torch.softmax(top_vals, dim=-1)
+            cut = (torch.cumsum(probs, dim=-1) - probs) > top_p
+            top_vals = top_vals.masked_fill(cut, float("-inf"))
+        picked = torch.multinomial(torch.softmax(top_vals, dim=-1), 1)
+        return top_idx.gather(-1, picked)
     if top_p and 0 < top_p < 1.0:
-        sorted_logits, idx = torch.sort(logits, descending=True)
+        sorted_logits, idx = torch.sort(logits, descending=True, dim=-1)
         probs = torch.softmax(sorted_logits, dim=-1)
         cut = (torch.cumsum(probs, dim=-1) - probs) > top_p
-        sorted_logits[cut] = float("-inf")
-        logits = torch.full_like(logits, float("-inf")).scatter(-1, idx, sorted_logits)
+        sorted_logits = sorted_logits.masked_fill(cut, float("-inf"))
+        picked = torch.multinomial(torch.softmax(sorted_logits, dim=-1), 1)
+        return idx.gather(-1, picked)
     return torch.multinomial(torch.softmax(logits, dim=-1), 1)
 
 

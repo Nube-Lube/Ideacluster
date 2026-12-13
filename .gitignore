@@ -99,6 +99,10 @@ tensorboard/
 tb/
 mlruns/
 
+# --- Benchmarks / simulation outputs --------------------------------------
+bench/*
+!bench/.gitkeep
+
 # --- Secrets (never commit real credentials) ------------------------------
 .env
 .env.*

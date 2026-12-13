@@ -66,8 +66,10 @@ def load_run(args):
     model.eval()
     payload_step = payload.get("step")
     del payload, sd
-    device = place_model(model, getattr(args, "device", "auto"))
-    info = {"path": path, "step": payload_step, "device": device}
+    want_dtype = torch.float32 if getattr(args, "fp32", False) else None
+    device = place_model(model, getattr(args, "device", "auto"), dtype=want_dtype)
+    dtype_name = "bf16" if next(model.parameters()).dtype == torch.bfloat16 else "fp32"
+    info = {"path": path, "step": payload_step, "device": device, "dtype": dtype_name}
     return cfg, tok, model, info
 
 
@@ -76,22 +78,25 @@ def load_run(args):
 _CUDA_HEADROOM = 1.5 * 2**30
 
 
-def _model_bytes(model) -> int:
-    return sum(t.numel() * t.element_size()
+def _model_bytes(model, dtype=None) -> int:
+    itemsize = torch.tensor([], dtype=dtype).element_size() if dtype is not None else None
+    return sum(t.numel() * (itemsize if itemsize is not None else t.element_size())
                for t in list(model.parameters()) + list(model.buffers()))
 
 
-def place_model(model, want: str = "auto") -> str:
+def place_model(model, want: str = "auto", dtype=None) -> str:
     """Put the model on the GPU if it fits, else keep it on CPU / system RAM.
 
     want: "auto" (GPU when free VRAM covers weights + headroom), "cuda", "cpu".
+    dtype: target dtype on CUDA (default torch.bfloat16; CPU stays fp32).
     Even when the free-memory check passes, a CUDA OOM while moving falls back
     to CPU instead of crashing (another process can grab VRAM in between)."""
     if want == "cpu" or not torch.cuda.is_available():
         if want == "cuda":
             print("[gen] --device cuda asked for, but CUDA is not available; using CPU")
         return "cpu"
-    need = _model_bytes(model) + _CUDA_HEADROOM
+    cuda_dtype = dtype if dtype is not None else torch.bfloat16
+    need = _model_bytes(model, cuda_dtype) + _CUDA_HEADROOM
     if want == "auto":
         try:
             free, total = torch.cuda.mem_get_info()
@@ -104,12 +109,14 @@ def place_model(model, want: str = "auto") -> str:
                   f"(--device cuda to force)")
             return "cpu"
     try:
-        model.to("cuda")
+        model.to(device="cuda", dtype=cuda_dtype)
         return "cuda"
     except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
         if not isinstance(e, torch.cuda.OutOfMemoryError) and "out of memory" not in str(e):
             raise
-        model.to("cpu")
+        if hasattr(model, "clear_decode_cache"):
+            model.clear_decode_cache()
+        model.to(device="cpu", dtype=torch.float32)
         torch.cuda.empty_cache()
         print("[gen] CUDA out of memory while loading; using CPU + system RAM")
         return "cpu"
@@ -124,9 +131,12 @@ def generate_safe(model, info, ids, **kw):
     except torch.cuda.OutOfMemoryError:
         if info["device"] != "cuda":
             raise
-        model.to("cpu")
+        if hasattr(model, "clear_decode_cache"):
+            model.clear_decode_cache()
+        model.to(device="cpu", dtype=torch.float32)
         torch.cuda.empty_cache()
         info["device"] = "cpu"
+        info["dtype"] = "fp32"
         print("[gen] CUDA out of memory during generation; moved the model to "
               "CPU + system RAM for the rest of this session (slower)")
         return model.generate(ids.to("cpu"), **kw)
@@ -198,6 +208,8 @@ def main():
                          "(1.0 = off; 1.1-1.3 typical)")
     ap.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
                     help="auto = GPU if the model fits in free VRAM, else CPU + RAM")
+    ap.add_argument("--fp32", action="store_true",
+                    help="keep weights in fp32 on CUDA instead of bf16")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--selftest", action="store_true",
                     help="run the KV-cache-vs-full-forward check and exit")
@@ -210,7 +222,7 @@ def main():
     cfg, tok, model, info = load_run(args)
     n_params = count_params(model)["total"]
     print(f"[gen] ckpt {info['path']} (step {info['step']}) "
-          f"| {n_params/1e6:.1f}M params | {info['device']}")
+          f"| {n_params/1e6:.1f}M params | {info['device']}/{info['dtype']}")
 
     if args.selftest:
         ok = selftest(model, tok, cfg, info["device"])
