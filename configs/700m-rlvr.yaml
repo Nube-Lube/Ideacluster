@@ -1,0 +1,25 @@
+# Non-agentic RLVR stage (Dr. GRPO + DAPO dynamic sampling), starting from
+# post-training B (step 108,000) with a fresh optimizer at constant LR 1e-6.
+#
+#   python scripts/train_rl.py --config configs/700m-rlvr.yaml ^
+#       --init-from ckpts/sub700m-post-b-0/sub700m-post-b-0_step00108000.pt
+extends: 700m-post-b.yaml
+name: sub700m-rlvr
+model:
+  seq_len: 32768
+  rope_theta: 1000000.0
+train:
+  lr: 1.0e-6
+  lr_schedule: constant
+  warmup_pct: 0.05
+  lr_points: null
+  steps: 500
+  grad_ckpt: true
+  grad_ckpt_layers: 0    # all 32 blocks checkpointed (~20.4 GiB peak at full 32k)
+  grad_clip: 1.0
+  bf16: true
+  eval_every: 10
+  save_every: 5
+  log_every: 1
+  keep_last_k: 2
+  seed: 2026

@@ -14,7 +14,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from substrate.config import ModelConfig
-from substrate.model import SubstrateLM, build_model
+from substrate.model import SubstrateLM, build_model, left_pad_prompts, sample_token
 
 FAILS = []
 
@@ -121,6 +121,65 @@ def test_device(device: str, dtype: torch.dtype):
                              temperature=0.8, top_k=10, top_p=0.9, eos_id=1)
     check(len(s_res["sequences"]) == 8 and all(1 <= l <= 20 for l in s_res["lengths"]),
           f"{tag}: generate_batch(N=8, top_k=10, top_p=0.9) produces 8 valid sequences")
+
+    # 4b. sample_token must handle NaN/Inf logits cleanly without CUDA device-side assert
+    bad_logits = torch.zeros((2, 64), device=device, dtype=dtype)
+    bad_logits[0, 3] = float("nan")
+    bad_logits[1, 7] = float("inf")
+    st_bad = sample_token(bad_logits, temperature=0.8, top_k=40, top_p=0.95)
+    if device == "cuda":
+        torch.cuda.synchronize()
+    check(tuple(st_bad.shape) == (2, 1) and bool((st_bad >= 0).all().item()),
+          f"{tag}: sample_token handles NaN/Inf logits cleanly")
+
+    # 5. Ragged / left-padded multi-prompt batch matches single generate() per prompt
+    ragged_seqs = [
+        [3, 17, 42, 9, 55, 11, 22, 33, 44],
+        [99, 12, 7],
+        [4, 5, 6, 7, 8, 9],
+        [200, 100],
+    ]
+    x_pad, p_lens = left_pad_prompts(ragged_seqs, pad_id=0)
+    x_pad = x_pad.to(device)
+    eos_tok = ref[5]
+    refs_rag_probe = m.generate(
+        torch.tensor([ragged_seqs[1]], dtype=torch.long, device=device),
+        max_new_tokens=16, temperature=0.0, eos_id=None, repetition_penalty=1.15,
+    )
+    if len(refs_rag_probe) > 4:
+        eos_tok = int(refs_rag_probe[4].item())
+    refs_rag = [
+        [int(t) for t in m.generate(
+            torch.tensor([seq], dtype=torch.long, device=device),
+            max_new_tokens=24, temperature=0.0, eos_id=eos_tok, repetition_penalty=1.15,
+        )]
+        for seq in ragged_seqs
+    ]
+    rag_ret = m.generate_batch(
+        x_pad, max_new_tokens=24, num_return_sequences=2, temperature=0.0,
+        eos_id=eos_tok, repetition_penalty=1.15, retire_finished=True, prompt_lens=p_lens,
+    )
+    rag_exp = [r for r in refs_rag for _ in range(2)]
+    check(rag_ret["sequences"] == rag_exp,
+          f"{tag}: generate_batch(ragged left-pad, rep=2, retire) matches single")
+    if device == "cuda":
+        rag_eager = m.generate_batch(
+            x_pad, max_new_tokens=24, num_return_sequences=2, temperature=0.0,
+            eos_id=eos_tok, repetition_penalty=1.15, retire_finished=False,
+            use_cudagraph=False, prompt_lens=p_lens,
+        )
+        check(rag_eager["sequences"] == rag_exp,
+              f"{tag}: generate_batch(ragged left-pad, eager, no-retire) matches single")
+
+        # 6. Runner replacement frees previous StaticKVCache before allocating larger one
+        m.clear_decode_cache()
+        torch.cuda.reset_peak_memory_stats()
+        _ = m.generate_batch(ids, max_new_tokens=16, num_return_sequences=4, temperature=0.0)
+        p1 = torch.cuda.max_memory_allocated()
+        _ = m.generate_batch(ids, max_new_tokens=256, num_return_sequences=8, temperature=0.0)
+        p2 = torch.cuda.max_memory_allocated()
+        m.clear_decode_cache()
+        check(p2 < p1 * 3.5, f"{tag}: _get_runner replaces old cache cleanly (p1={p1}, p2={p2})")
 
 
 def main() -> int:

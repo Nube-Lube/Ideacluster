@@ -9,7 +9,7 @@ Trainer computes CE(model(ids[:, :-1]), ids[:, 1:]).
 """
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -204,9 +204,10 @@ def set_attn_backend(name: str):
 class StaticKVCache:
     """Preallocated per-model KV buffers for fast incremental/batched decoding.
 
-    Buffers have shape [max_batch, n_kv_heads, max_len, head_dim] per layer.
+    Uses a single contiguous buffer so freeing or replacing the cache releases
+    100% of its CUDA reservation without fragmented per-layer holes.
     Active sequences occupy rows [0:n_active]; finished sequences can be retired
-    in-place via swap_drop() so decoding shrinks as rollouts finish.
+    in-place via swap_row() so decoding shrinks as rollouts finish.
     """
 
     def __init__(self, n_layers: int, max_batch: int, n_kv_heads: int,
@@ -215,10 +216,17 @@ class StaticKVCache:
         self.n_active = int(max_batch)
         self.max_len = int(max_len)
         self.cur_len = 0
-        self.k = [torch.zeros((max_batch, n_kv_heads, max_len, head_dim),
-                              device=device, dtype=dtype) for _ in range(n_layers)]
-        self.v = [torch.zeros((max_batch, n_kv_heads, max_len, head_dim),
-                              device=device, dtype=dtype) for _ in range(n_layers)]
+        self.buf = torch.zeros(
+            (2, n_layers, max_batch, n_kv_heads, max_len, head_dim),
+            device=device, dtype=dtype,
+        )
+        self.k = [self.buf[0, i] for i in range(n_layers)]
+        self.v = [self.buf[1, i] for i in range(n_layers)]
+
+    def release(self):
+        self.k.clear()
+        self.v.clear()
+        self.buf = None
 
     def layer(self, idx: int):
         return _LayerKV(self, idx)
@@ -297,10 +305,16 @@ class Attention(nn.Module):
         if self.q_norm is not None:      # Qwen3 QK-norm, before RoPE
             q, k = self.q_norm(q), self.k_norm(k)
 
-        if self.use_rope and pos is not None:
+        if self.use_rope and pos is not None and not isinstance(kv_cache, _LayerKV):
             cos, sin = rope_for_positions(pos, self.head_dim, self.rope_theta,
                                           q.dtype, self.rope_style)
             q, k = apply_rope(q, k, cos, sin, self.rope_style)
+        elif self.use_rope and pos is not None:
+            end_pos = int(pos.max().item()) + 1
+            cos, sin = get_rope_table(end_pos, self.head_dim, self.rope_theta,
+                                      x.device, q.dtype, self.rope_style)
+            q, k = apply_rope(q, k, cos[pos].unsqueeze(1), sin[pos].unsqueeze(1),
+                              self.rope_style)
         elif self.use_rope:
             end = pos_offset + x.shape[1]
             cos, sin = get_rope_table(end, self.head_dim, self.rope_theta,
@@ -309,7 +323,7 @@ class Attention(nn.Module):
             sin = sin[pos_offset:end]
             q, k = apply_rope(q, k, cos, sin, self.rope_style)
 
-        if attn_mask is not None:
+        if attn_mask is not None and kv_cache is None:
             # document-masked training (no KV cache on this path)
             if isinstance(attn_mask, torch.Tensor):
                 if self.n_rep > 1:
@@ -334,7 +348,8 @@ class Attention(nn.Module):
                 from torch.nn.attention import SDPBackend, sdpa_kernel
                 qg = q.view(B, self.n_kv_heads, self.n_rep, self.head_dim)
                 with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
-                    y = F.scaled_dot_product_attention(qg, k, v, is_causal=False)
+                    y = F.scaled_dot_product_attention(
+                        qg, k, v, attn_mask=attn_mask, is_causal=False)
                 y = y.reshape(B, 1, self.n_heads * self.head_dim)
                 return self.wo(y)
         elif kv_cache is not None:
@@ -348,9 +363,10 @@ class Attention(nn.Module):
             # No GQA-capable kernel: expand K/V by hand (the pre-existing path).
             k = k.repeat_interleave(self.n_rep, dim=1)
             v = v.repeat_interleave(self.n_rep, dim=1)
-        causal = (pos_offset == 0 and x.shape[1] > 1)
+        causal = (pos_offset == 0 and x.shape[1] > 1 and attn_mask is None)
         y = F.scaled_dot_product_attention(
-            q, k, v, is_causal=causal, enable_gqa=self.native_gqa)
+            q, k, v, attn_mask=attn_mask, is_causal=causal,
+            enable_gqa=self.native_gqa and attn_mask is None)
         y = y.transpose(1, 2).reshape(x.shape[0], x.shape[1], -1)
         return self.wo(y)
 
@@ -411,17 +427,32 @@ class _DecodeGraphRunner:
         self.batch_buckets = sorted({b for b in (1, 2, 4, 8, 12, 16, 20, 24)
                                      if b < max_batch} | {max_batch})
         self.tok_in = torch.zeros((max_batch, 1), dtype=torch.long, device=device)
-        self.pos_idx = torch.zeros((1,), dtype=torch.long, device=device)
-        self.mask_full = torch.zeros((1, 1, 1, max_len), dtype=kv_dtype, device=device)
+        self.kv_pos = torch.zeros((1,), dtype=torch.long, device=device)
+        self.pos_idx = torch.zeros((max_batch,), dtype=torch.long, device=device)
+        self.mask_full = torch.zeros((max_batch, 1, 1, max_len), dtype=kv_dtype, device=device)
         self.logits_full = torch.empty((max_batch, 1, model.m.vocab_size),
                                        dtype=kv_dtype, device=device)
         self.pool = torch.cuda.graph_pool_handle()
         self.graphs: dict = {}
 
-    def prepare(self, L0: int):
-        self.mask_full[..., :L0] = 0.0
+    def close(self):
+        self.graphs.clear()
+        if self.kv is not None:
+            self.kv.release()
+            self.kv = None
+
+    def prepare(self, L0: int, pad_lens: Optional[List[int]] = None):
+        self.mask_full[:, :, :, :L0] = 0.0
         if L0 < self.max_len:
-            self.mask_full[..., L0:] = float("-inf")
+            self.mask_full[:, :, :, L0:] = float("-inf")
+        if pad_lens is not None:
+            for i, p in enumerate(pad_lens):
+                if p > 0:
+                    self.mask_full[i, :, :, :p] = float("-inf")
+
+    def copy_mask_row(self, dst: int, src: int):
+        if dst != src:
+            self.mask_full[dst].copy_(self.mask_full[src])
 
     def _bucket(self, val: int, choices: list) -> int:
         for c in choices:
@@ -437,19 +468,27 @@ class _DecodeGraphRunner:
         n_rep = H_q // H_kv
         D = m.blocks[0].attn.head_dim
         tok_in = self.tok_in[:batch_b]
-        pos_idx = self.pos_idx
-        mask_buf = self.mask_full[:, :, :, :kv_cap]
+        kv_pos = self.kv_pos
+        pos_idx = self.pos_idx[:batch_b]
+        mask_buf = self.mask_full[:batch_b, :, :, :kv_cap]
         logits_out = self.logits_full[:batch_b]
         kb = [k[:batch_b, :, :kv_cap, :] for k in self.kv.k]
         vb = [v[:batch_b, :, :kv_cap, :] for v in self.kv.v]
         use_amp = self.dtype != self.weight_dtype
 
         def step_fn():
-            with torch.autocast("cuda", dtype=self.dtype, enabled=use_amp):
+            # cache_enabled=False: the fp32->bf16 weight casts must be captured
+            # INTO the graph. Under an outer autocast (rl_trainer wraps rollouts
+            # in one), the cast cache would instead hand the capture the cached
+            # bf16 copies made during warm-up; the graph then keeps their raw
+            # pointers, the outer block's exit frees them, and later replays read
+            # reused memory (non-finite logits, then illegal memory access).
+            with torch.autocast("cuda", dtype=self.dtype, enabled=use_amp,
+                                cache_enabled=False):
                 h = m.tok_emb(tok_in)
                 if self.cos_t is not None:
-                    c = self.cos_t[pos_idx].unsqueeze(1)
-                    s = self.sin_t[pos_idx].unsqueeze(1)
+                    c = self.cos_t[pos_idx].unsqueeze(1).unsqueeze(2)
+                    s = self.sin_t[pos_idx].unsqueeze(1).unsqueeze(2)
                 for i, blk in enumerate(m.blocks):
                     attn = blk.attn
                     hn = blk.attn_norm(h)
@@ -460,8 +499,8 @@ class _DecodeGraphRunner:
                         q1, k1 = attn.q_norm(q1), attn.k_norm(k1)
                     if attn.use_rope:
                         q1, k1 = apply_rope(q1, k1, c, s, attn.rope_style)
-                    kb[i].index_copy_(2, pos_idx, k1)
-                    vb[i].index_copy_(2, pos_idx, v1)
+                    kb[i].index_copy_(2, kv_pos, k1)
+                    vb[i].index_copy_(2, kv_pos, v1)
                     qg = q1.view(batch_b, H_kv, n_rep, D)
                     with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
                         y = F.scaled_dot_product_attention(
@@ -485,13 +524,18 @@ class _DecodeGraphRunner:
         self.graphs[(batch_b, kv_cap)] = g
         return g
 
-    def step(self, tok_ids: torch.Tensor, pos_offset: int) -> torch.Tensor:
+    def step(self, tok_ids: torch.Tensor, kv_offset: int,
+             rope_pos: Optional[torch.Tensor] = None) -> torch.Tensor:
         B = tok_ids.shape[0]
         batch_b = self._bucket(B, self.batch_buckets)
-        kv_cap = self._bucket(pos_offset + 1, self.kv_buckets)
+        kv_cap = self._bucket(kv_offset + 1, self.kv_buckets)
         self.tok_in[:B].copy_(tok_ids)
-        self.pos_idx.fill_(pos_offset)
-        self.mask_full[0, 0, 0, pos_offset] = 0.0
+        self.kv_pos.fill_(kv_offset)
+        if rope_pos is None:
+            self.pos_idx[:B].fill_(kv_offset)
+        else:
+            self.pos_idx[:B].copy_(rope_pos[:B])
+        self.mask_full[:B, :, :, kv_offset] = 0.0
         g = self.graphs.get((batch_b, kv_cap))
         if g is None:
             g = self._capture(batch_b, kv_cap)
@@ -535,25 +579,25 @@ class SubstrateLM(nn.Module):
 
     def forward(self, ids, pos_offset=0, kv_caches=None, pos=None, attn_mask=None):
         """pos [B, L] / attn_mask (see doc_attention_mask): document-masked
-        training. Both None = the original packed-causal path, unchanged."""
+        training, or per-row position/mask during padded KV-cache decode."""
         h = self.tok_emb(ids)
-        if pos is None and attn_mask is None:
-            is_static = isinstance(kv_caches, StaticKVCache)
+        is_static = isinstance(kv_caches, StaticKVCache)
+        if kv_caches is None and (pos is not None or attn_mask is not None):
             for i, blk in enumerate(self.blocks):
-                cache = (kv_caches.layer(i) if is_static
-                         else (kv_caches[i] if kv_caches is not None else None))
                 if self._ckpt(i):
-                    h = checkpoint(blk, h, pos_offset, cache, use_reentrant=False)
+                    h = checkpoint(blk, h, 0, None, False, pos, attn_mask,
+                                   use_reentrant=False)
                 else:
-                    h = blk(h, pos_offset, cache)
+                    h = blk(h, 0, None, False, pos, attn_mask)
             return self.lm_head(self.final_norm(h))
-        assert kv_caches is None, "document masking is a training path (no KV cache)"
         for i, blk in enumerate(self.blocks):
+            cache = (kv_caches.layer(i) if is_static
+                     else (kv_caches[i] if kv_caches is not None else None))
             if self._ckpt(i):
-                h = checkpoint(blk, h, 0, None, False, pos, attn_mask,
+                h = checkpoint(blk, h, pos_offset, cache, False, pos, attn_mask,
                                use_reentrant=False)
             else:
-                h = blk(h, 0, None, False, pos, attn_mask)
+                h = blk(h, pos_offset, cache, False, pos, attn_mask)
         return self.lm_head(self.final_norm(h))
 
     def forward_with_stats(self, ids, pos_offset=0):
@@ -587,11 +631,20 @@ class SubstrateLM(nn.Module):
         return self.forward(tok_ids, pos_offset=pos_offset, kv_caches=kv)
 
     def clear_decode_cache(self):
-        self._decode_runner = None
-        self._batch_runner = None
+        import gc
+        for attr in ("_decode_runner", "_batch_runner"):
+            r = getattr(self, attr, None)
+            if r is not None:
+                r.close()
+                setattr(self, attr, None)
+            del r
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def _get_runner(self, max_batch: int, need_len: int, device: torch.device,
                     is_batch: bool = False) -> _DecodeGraphRunner:
+        import gc
         attr = "_batch_runner" if is_batch else "_decode_runner"
         kv_dtype = self._kv_dtype(device)
         runner = getattr(self, attr, None)
@@ -599,10 +652,18 @@ class SubstrateLM(nn.Module):
                 and runner.weight_dtype == self.tok_emb.weight.dtype
                 and runner.max_batch >= max_batch and runner.max_len >= need_len):
             return runner
-        # Release old graphs/KV before allocating larger buffers
+        # Drop EVERY reference to the old KV cache and CUDA graphs before allocating new ones
+        if runner is not None:
+            runner.close()
         setattr(self, attr, None)
+        del runner
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         alloc_len = need_len if is_batch else max(need_len, min(self.m.seq_len, 2048))
-        if not is_batch and need_len > 2048 and need_len <= self.m.seq_len:
+        if is_batch:
+            alloc_len = min(self.m.seq_len, ((alloc_len + 1023) // 1024) * 1024)
+        elif need_len > 2048 and need_len <= self.m.seq_len:
             alloc_len = min(self.m.seq_len, max(need_len, 4096))
         runner = _DecodeGraphRunner(self, max_batch, alloc_len, device, kv_dtype)
         setattr(self, attr, runner)
@@ -681,68 +742,126 @@ class SubstrateLM(nn.Module):
                        top_p: float = 0.0, eos_id: Optional[int] = None,
                        repetition_penalty: float = 1.0,
                        retire_finished: bool = True,
-                       decode_fn=None, use_cudagraph: bool = True):
+                       decode_fn=None, use_cudagraph: bool = True,
+                       prompt_lens: Optional[List[int]] = None,
+                       min_kv_len: Optional[int] = None):
         """Batched sampling with static KV cache and early retirement of finished rows.
 
         ids: [1, L0] (replicated `num_return_sequences` times after single prefill)
-             or [B, L0] (where num_return_sequences == 1).
+             or [B, L0] (optionally left-padded when `prompt_lens` lists each row's
+             unpadded length, right-aligned at `[L0 - plen : L0]`).
         Returns {"sequences": List[List[int]], "eos_reached": List[bool], "lengths": List[int]}.
         """
         B_in, L0 = ids.shape
-        if B_in == 1 and num_return_sequences > 1:
-            N = int(num_return_sequences)
-            single_prefill = True
+        rep = int(num_return_sequences)
+        if prompt_lens is not None:
+            assert len(prompt_lens) == B_in, "prompt_lens must match ids batch size"
+            assert all(1 <= int(l) <= L0 for l in prompt_lens), "invalid prompt_lens"
+            pad_in = [L0 - int(l) for l in prompt_lens]
+            has_ragged = any(p > 0 for p in pad_in)
         else:
-            if num_return_sequences != 1:
-                ids = ids.repeat_interleave(num_return_sequences, dim=0)
-            N = ids.shape[0]
+            pad_in = [0] * B_in
+            has_ragged = False
+
+        if B_in == 1 and rep > 1:
+            N = rep
+            single_prefill = not has_ragged
+        else:
+            N = B_in * rep
             single_prefill = False
 
         if max_new_tokens <= 0:
             return {"sequences": [[] for _ in range(N)],
                     "eos_reached": [False] * N, "lengths": [0] * N}
 
+        row_pads = [p for p in pad_in for _ in range(rep)]
         need_len = L0 + max_new_tokens
+        alloc_need = max(need_len, int(min_kv_len)) if min_kv_len is not None else need_len
+        alloc_need = min(self.m.seq_len, alloc_need)
         use_graph = (use_cudagraph and decode_fn is None and ids.device.type == "cuda"
                      and max_new_tokens >= 4)
+        runner = None
         if use_graph:
-            runner = self._get_runner(N, need_len, ids.device, is_batch=True)
+            runner = self._get_runner(N, alloc_need, ids.device, is_batch=True)
             kv = runner.kv
-            runner.prepare(L0)
-            step_fn = lambda tok, pos, _kv: runner.step(tok, pos)
+            runner.prepare(L0, pad_lens=row_pads if has_ragged else None)
+            step_fn = lambda tok, pos, _kv, rp=None, am=None: runner.step(tok, pos, rp)
         else:
             kv = self.alloc_kv_cache(N, need_len, device=ids.device)
             if any(b.use_rope for b in self.blocks):
                 get_rope_table(need_len, self.blocks[0].attn.head_dim,
                                self.m.rope_theta, ids.device, self._kv_dtype(ids.device),
                                self.m.rope_style)
-            step_fn = decode_fn if decode_fn is not None else self._decode_step
+            step_fn = (decode_fn if decode_fn is not None
+                       else lambda tok, pos, _kv, rp=None, am=None:
+                       self.forward(tok, pos_offset=pos, kv_caches=_kv, pos=rp, attn_mask=am))
 
         if single_prefill:
-            logits1 = self.forward(ids, pos_offset=0, kv_caches=kv)
-            kv.broadcast_from_first(N, L0)
+            logits1 = self.forward(ids[:, pad_in[0]:L0], pos_offset=0, kv_caches=kv)
+            kv.broadcast_from_first(N, int(prompt_lens[0]) if prompt_lens else L0)
             logits = logits1[:, -1:].expand(N, 1, -1)
-        else:
-            logits = self.forward(ids, pos_offset=0, kv_caches=kv)
+        elif has_ragged:
+            # Prefill each prompt right-aligned into [pad_j : L0] in reverse order so row 0
+            # stays scratch-free until prompt 0 copies out cleanly.
+            prefill_logits = [None] * B_in
+            for j in range(B_in - 1, -1, -1):
+                pj = pad_in[j]
+                lj = L0 - pj
+                lj_out = self.forward(ids[j:j + 1, pj:L0], pos_offset=0, kv_caches=kv)
+                prefill_logits[j] = lj_out[:, -1:, :]
+                r0, r1 = j * rep, (j + 1) * rep
+                for kb, vb in zip(kv.k, kv.v):
+                    k_src = kb[0:1, :, :lj, :].clone() if (j == 0 and pj > 0) else kb[0:1, :, :lj, :]
+                    v_src = vb[0:1, :, :lj, :].clone() if (j == 0 and pj > 0) else vb[0:1, :, :lj, :]
+                    kb[r0:r1, :, pj:L0, :].copy_(k_src.expand(rep, -1, -1, -1))
+                    vb[r0:r1, :, pj:L0, :].copy_(v_src.expand(rep, -1, -1, -1))
+            logits = torch.cat([pl.expand(rep, -1, -1) for pl in prefill_logits], dim=0)
             kv.cur_len = L0
+            kv.n_active = N
+        else:
+            ids_rep = ids if rep == 1 else ids.repeat_interleave(rep, dim=0)
+            logits = self.forward(ids_rep, pos_offset=0, kv_caches=kv)
+            kv.cur_len = L0
+
+        eager_mask = None
+        if not use_graph and has_ragged:
+            eager_mask = torch.zeros((N, 1, 1, need_len), dtype=self._kv_dtype(ids.device),
+                                     device=ids.device)
+            for r, p in enumerate(row_pads):
+                if p > 0:
+                    eager_mask[r, :, :, :p] = float("-inf")
 
         seen = None
         if repetition_penalty and repetition_penalty != 1.0:
             seen = torch.zeros((N, logits.size(-1)), dtype=torch.bool, device=logits.device)
             if single_prefill:
-                seen[:, ids.view(-1)] = True
+                seen[:, ids[:, pad_in[0]:L0].view(-1)] = True
             else:
-                seen.scatter_(1, ids, True)
+                for j in range(B_in):
+                    pj = pad_in[j]
+                    tok_row = ids[j, pj:L0].view(1, -1).expand(rep, -1)
+                    seen[j * rep:(j + 1) * rep].scatter_(1, tok_row, True)
 
         results: List[List[int]] = [[] for _ in range(N)]
         eos_reached = [False] * N
         slot_to_orig = list(range(N))
+        active_pads = list(row_pads)
         active_n = N
         for step in range(max_new_tokens):
             row = logits[:, -1]
+            finite_rows = torch.isfinite(row).all(dim=-1)
+            bad_rows = None
+            if not bool(finite_rows.all().item()):
+                bad_rows = (~finite_rows).nonzero(as_tuple=True)[0].tolist()
+                print(f"[generate_batch] warning: non-finite logits at step={step} rows={bad_rows}; forcing EOS",
+                      flush=True)
+                row = torch.where(finite_rows.unsqueeze(1), row, torch.zeros_like(row))
             if seen is not None:
                 row = apply_repetition_penalty(row, seen[:active_n], repetition_penalty)
             nxt = sample_token(row, temperature, top_k, top_p)  # [active_n, 1]
+            if bad_rows is not None:
+                fill_id = eos_id if eos_id is not None else 0
+                nxt[bad_rows, 0] = fill_id
             if seen is not None:
                 seen[:active_n].scatter_(1, nxt, True)
 
@@ -763,9 +882,14 @@ class SubstrateLM(nn.Module):
                     last = active_n - 1
                     if s != last:
                         kv.swap_row(s, last)
+                        if runner is not None:
+                            runner.copy_mask_row(s, last)
+                        if eager_mask is not None:
+                            eager_mask[s].copy_(eager_mask[last])
                         if seen is not None:
                             seen[s].copy_(seen[last])
                         slot_to_orig[s] = slot_to_orig[last]
+                        active_pads[s] = active_pads[last]
                     active_n -= 1
                 if active_n == 0:
                     break
@@ -777,13 +901,34 @@ class SubstrateLM(nn.Module):
                 break
 
             if step + 1 < max_new_tokens:
-                logits = step_fn(nxt.view(active_n, 1), L0 + step, kv)
+                kv_off = L0 + step
+                if has_ragged:
+                    rp_vals = [kv_off - active_pads[s] for s in range(active_n)]
+                    rp = torch.tensor(rp_vals, dtype=torch.long, device=ids.device)
+                    if runner is not None:
+                        logits = step_fn(nxt.view(active_n, 1), kv_off, kv, rp, None)
+                    else:
+                        rp_2d = rp.unsqueeze(1)
+                        am = eager_mask[:active_n, :, :, :kv_off + 1]
+                        logits = step_fn(nxt.view(active_n, 1), kv_off, kv, rp_2d, am)
+                else:
+                    logits = step_fn(nxt.view(active_n, 1), kv_off, kv)
 
         return {
             "sequences": results,
             "eos_reached": eos_reached,
             "lengths": [len(s) for s in results],
         }
+
+
+def left_pad_prompts(seqs: List[List[int]], pad_id: int = 0) -> Tuple[torch.Tensor, List[int]]:
+    """Left-pad ragged token sequences to [B, max_len]; returns (tensor, prompt_lens)."""
+    lens = [len(s) for s in seqs]
+    width = max(lens)
+    x = torch.full((len(seqs), width), pad_id, dtype=torch.long)
+    for i, s in enumerate(seqs):
+        x[i, width - len(s):] = torch.tensor(s, dtype=torch.long)
+    return x, lens
 
 
 def apply_repetition_penalty(logits_row, seen, penalty: float):
@@ -798,11 +943,24 @@ def apply_repetition_penalty(logits_row, seen, penalty: float):
     return row
 
 
+def _safe_multinomial(probs: torch.Tensor) -> torch.Tensor:
+    probs = torch.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+    sums = probs.sum(dim=-1, keepdim=True)
+    bad = ~(sums > 0)
+    if bool(bad.any().item()):
+        fallback = torch.zeros_like(probs)
+        fallback[:, 0] = 1.0
+        probs = torch.where(bad, fallback, probs)
+    return torch.multinomial(probs, 1)
+
+
 def sample_token(logits_row, temperature, top_k, top_p):
     """logits_row: [B, V] -> [B, 1] long."""
     if temperature <= 0:
         return torch.argmax(logits_row, dim=-1, keepdim=True)
     logits = logits_row.float() / temperature
+    if not bool(torch.isfinite(logits).all().item()):
+        logits = torch.nan_to_num(logits, nan=0.0, posinf=1e4, neginf=-1e4)
     if top_k and top_k > 0:
         k = min(int(top_k), logits.size(-1))
         top_vals, top_idx = torch.topk(logits, k, dim=-1)
@@ -810,16 +968,16 @@ def sample_token(logits_row, temperature, top_k, top_p):
             probs = torch.softmax(top_vals, dim=-1)
             cut = (torch.cumsum(probs, dim=-1) - probs) > top_p
             top_vals = top_vals.masked_fill(cut, float("-inf"))
-        picked = torch.multinomial(torch.softmax(top_vals, dim=-1), 1)
+        picked = _safe_multinomial(torch.softmax(top_vals, dim=-1))
         return top_idx.gather(-1, picked)
     if top_p and 0 < top_p < 1.0:
         sorted_logits, idx = torch.sort(logits, descending=True, dim=-1)
         probs = torch.softmax(sorted_logits, dim=-1)
         cut = (torch.cumsum(probs, dim=-1) - probs) > top_p
         sorted_logits = sorted_logits.masked_fill(cut, float("-inf"))
-        picked = torch.multinomial(torch.softmax(sorted_logits, dim=-1), 1)
+        picked = _safe_multinomial(torch.softmax(sorted_logits, dim=-1))
         return idx.gather(-1, picked)
-    return torch.multinomial(torch.softmax(logits, dim=-1), 1)
+    return _safe_multinomial(torch.softmax(logits, dim=-1))
 
 
 def build_model(m: ModelConfig) -> SubstrateLM:
