@@ -280,6 +280,16 @@ class RLTask:
     verify: Callable[[str, List[dict], bool], Tuple[bool, str]]
     tool_env: Optional[Callable[[str, Dict[str, Any]], str]] = None
     system: Optional[str] = None
+    subtask: str = ""
+
+    def __post_init__(self):
+        if not self.subtask:
+            if self.task_id.startswith(("gsm8k_", "eval_gsm8k_")):
+                self.subtask = "gsm8k"
+            elif self.task_id.startswith(("fmt_", "eval_fmt_")):
+                self.subtask = "format"
+            else:
+                self.subtask = self.task_id
 
 
 # ---- Synthetic generators --------------------------------------------------
@@ -523,12 +533,20 @@ class NonAgenticTaskPool:
         ngrams_path: str = "data/sft/decontam/ngrams.pkl",
         exclude_tau: bool = True,
         eval_holdout_per_source: int = 100,
+        dynamic_balance: bool = True,
+        dyn_floor: float = 0.0375,
+        ema_alpha: float = 0.15,
+        cooldown_steps: int = 10,
     ):
         self.tok = tok
         self.tools = tools
         self.rng = random.Random(seed)
-        self.weights = weights or {"math": 0.15, "word": 0.40, "tool": 0.40, "format": 0.05}
+        self.weights = weights or {"math": 0.25, "word": 0.15, "tool": 0.55, "format": 0.05}
         self.max_prompt_tokens = int(max_prompt_tokens)
+        self.dynamic_balance = bool(dynamic_balance)
+        self.dyn_floor = float(dyn_floor)
+        self.ema_alpha = float(ema_alpha)
+        self.cooldown_steps = int(cooldown_steps)
         dc = load_decontam_index(ngrams_path)
 
         # Load decontaminated GSM8K train (never test split)
@@ -588,43 +606,172 @@ class NonAgenticTaskPool:
         ]
         if not self._active_families:
             raise ValueError("No active RLVR task families configured")
-        self._cum_weights = []
-        tot = sum(self.weights[k] for k in self._active_families)
-        acc = 0.0
-        for k in self._active_families:
-            acc += self.weights[k] / tot
-            self._cum_weights.append(acc)
 
-    def _pick_family(self) -> str:
-        r = self.rng.random()
-        for fam, c in zip(self._active_families, self._cum_weights):
-            if r <= c:
-                return fam
-        return self._active_families[-1]
+        # Build per-subtask base weights (preserving family proportions at init p_k=0.5)
+        self._subtask_gens: Dict[str, Callable[[], RLTask]] = {}
+        self._subtask_family: Dict[str, str] = {}
+        self.subtask_base_w: Dict[str, float] = {}
+        if self.weights.get("math", 0) > 0:
+            mw = float(self.weights["math"]) / len(MATH_GENS)
+            for gen in MATH_GENS:
+                name = gen.__name__.lstrip("_")
+                self._subtask_gens[name] = lambda g=gen: g(self.rng)
+                self._subtask_family[name] = "math"
+                self.subtask_base_w[name] = mw
+        if self.weights.get("word", 0) > 0:
+            ww = float(self.weights["word"])
+            if self.gsm_train:
+                self._subtask_gens["gsm8k"] = self._sample_gsm8k
+                self._subtask_family["gsm8k"] = "word"
+                self.subtask_base_w["gsm8k"] = ww * 0.6
+                tpl_w = ww * 0.4 / len(WORD_GENS)
+            else:
+                tpl_w = ww / len(WORD_GENS)
+            for gen in WORD_GENS:
+                name = gen.__name__.lstrip("_")
+                self._subtask_gens[name] = lambda g=gen: g(self.rng, self.tools)
+                self._subtask_family[name] = "word"
+                self.subtask_base_w[name] = tpl_w
+        if self.weights.get("tool", 0) > 0:
+            tw = float(self.weights["tool"])
+            self._subtask_gens["t_calc"] = lambda: _t_calc(self.rng, self.tools)
+            self._subtask_gens["t_weather"] = lambda: _t_weather(self.rng, self.tools, TRAIN_CITIES)
+            self._subtask_gens["t_search"] = lambda: _t_search(self.rng, self.tools, TRAIN_PLACES)
+            for nm in ("t_calc", "t_weather", "t_search"):
+                self._subtask_family[nm] = "tool"
+            self.subtask_base_w["t_calc"] = tw * 0.45
+            self.subtask_base_w["t_weather"] = tw * 0.275
+            self.subtask_base_w["t_search"] = tw * 0.275
+        if self.weights.get("format", 0) > 0 and self.fmt_train:
+            self._subtask_gens["format"] = self._sample_format
+            self._subtask_family["format"] = "format"
+            self.subtask_base_w["format"] = float(self.weights["format"])
+
+        self.subtask_ema: Dict[str, float] = {k: 0.5 for k in self.subtask_base_w}
+        self.subtask_counts: Dict[str, int] = {k: 0 for k in self.subtask_base_w}
+        self.prompt_history: Dict[str, Dict[str, Any]] = {}
+        self.current_step: int = 0
+
+    def _subtask_weights(self) -> List[Tuple[str, float]]:
+        out: List[Tuple[str, float]] = []
+        for k, base_w in self.subtask_base_w.items():
+            if self.dynamic_balance:
+                p_k = self.subtask_ema.get(k, 0.5)
+                w = base_w * max(self.dyn_floor, p_k * (1.0 - p_k))
+            else:
+                w = base_w
+            out.append((k, w))
+        return out
+
+    def _pick_weighted(self, items: List[Tuple[str, float]]) -> str:
+        tot = sum(w for _, w in items) or 1.0
+        r = self.rng.random() * tot
+        acc = 0.0
+        for k, w in items:
+            acc += w
+            if r <= acc:
+                return k
+        return items[-1][0]
+
+    def _pick_subtask(self) -> str:
+        return self._pick_weighted(self._subtask_weights())
+
+    def _is_prompt_eligible(self, task_id: str) -> bool:
+        rec = self.prompt_history.get(task_id)
+        if not rec:
+            return True
+        if rec.get("retired"):
+            return False
+        if rec.get("n_ok", 1) == 0 and (self.current_step - int(rec.get("step", -999))) < self.cooldown_steps:
+            return False
+        return True
+
+    def _sample_gsm8k(self) -> RLTask:
+        # Try random probes first before scanning full list
+        for _ in range(16):
+            idx, q, ans = self.rng.choice(self.gsm_train)
+            tid = f"gsm8k_{idx}"
+            if self._is_prompt_eligible(tid):
+                return RLTask(tid, "word", q, self.tools, verify_number(ans),
+                              tool_env=_default_calc_env, subtask="gsm8k")
+        cands = [row for row in self.gsm_train if self._is_prompt_eligible(f"gsm8k_{row[0]}")]
+        idx, q, ans = self.rng.choice(cands if cands else self.gsm_train)
+        return RLTask(f"gsm8k_{idx}", "word", q, self.tools, verify_number(ans),
+                      tool_env=_default_calc_env, subtask="gsm8k")
+
+    def _sample_format(self) -> RLTask:
+        for _ in range(16):
+            idx, sys_m, usr_m, ver = self.rng.choice(self.fmt_train)
+            tid = f"fmt_{ver.get('pattern_id', 'x')}_{idx}"
+            if self._is_prompt_eligible(tid):
+                return RLTask(tid, "format", usr_m, None, verify_format(ver),
+                              system=sys_m, subtask="format")
+        cands = [row for row in self.fmt_train
+                 if self._is_prompt_eligible(f"fmt_{row[3].get('pattern_id', 'x')}_{row[0]}")]
+        idx, sys_m, usr_m, ver = self.rng.choice(cands if cands else self.fmt_train)
+        return RLTask(f"fmt_{ver.get('pattern_id', 'x')}_{idx}", "format", usr_m, None,
+                      verify_format(ver), system=sys_m, subtask="format")
+
+    def record_group(self, task: RLTask, n_ok: int, n_total: int, step: Optional[int] = None):
+        """Update subtask EMA and finite-prompt cooldown/retire history after a group finishes."""
+        if n_total <= 0:
+            return
+        cur_step = self.current_step if step is None else int(step)
+        k = task.subtask
+        if k in self.subtask_ema:
+            grp_p = float(n_ok) / float(n_total)
+            prev = self.subtask_ema[k]
+            self.subtask_ema[k] = (1.0 - self.ema_alpha) * prev + self.ema_alpha * grp_p
+            self.subtask_counts[k] = self.subtask_counts.get(k, 0) + 1
+        if task.task_id.startswith(("gsm8k_", "fmt_")):
+            self.prompt_history[task.task_id] = {
+                "step": cur_step,
+                "n_ok": int(n_ok),
+                "n": int(n_total),
+                "retired": (int(n_ok) == int(n_total)),
+            }
+
+    def dyn_summary(self) -> Dict[str, Any]:
+        items = self._subtask_weights()
+        tot = sum(w for _, w in items) or 1.0
+        return {
+            k: {
+                "p": round(self.subtask_ema[k], 3),
+                "share": round(w / tot, 4),
+                "n": self.subtask_counts[k],
+            }
+            for k, w in items
+        }
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "rng": self.rng.getstate(),
+            "subtask_ema": dict(self.subtask_ema),
+            "subtask_counts": dict(self.subtask_counts),
+            "prompt_history": dict(self.prompt_history),
+            "current_step": int(self.current_step),
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]):
+        if not state:
+            return
+        if "rng" in state:
+            self.rng.setstate(state["rng"])
+        if "subtask_ema" in state:
+            for k, v in state["subtask_ema"].items():
+                if k in self.subtask_ema:
+                    self.subtask_ema[k] = float(v)
+        if "subtask_counts" in state:
+            for k, v in state["subtask_counts"].items():
+                if k in self.subtask_counts:
+                    self.subtask_counts[k] = int(v)
+        if "prompt_history" in state:
+            self.prompt_history = dict(state["prompt_history"])
+        if "current_step" in state:
+            self.current_step = int(state["current_step"])
 
     def sample_task(self) -> RLTask:
-        fam = self._pick_family()
-        if fam == "math":
-            return self.rng.choice(MATH_GENS)(self.rng)
-        if fam == "word":
-            if self.gsm_train and self.rng.random() < 0.6:
-                idx, q, ans = self.rng.choice(self.gsm_train)
-                return RLTask(f"gsm8k_{idx}", "word", q, self.tools,
-                              verify_number(ans), tool_env=_default_calc_env)
-            return self.rng.choice(WORD_GENS)(self.rng, self.tools)
-        if fam == "tool":
-            r = self.rng.random()
-            if r < 0.45:
-                return _t_calc(self.rng, self.tools)
-            if r < 0.725:
-                return _t_weather(self.rng, self.tools, TRAIN_CITIES)
-            return _t_search(self.rng, self.tools, TRAIN_PLACES)
-        # format
-        idx, sys_m, usr_m, ver = self.rng.choice(self.fmt_train)
-        return RLTask(
-            f"fmt_{ver.get('pattern_id', 'x')}_{idx}",
-            "format", usr_m, None, verify_format(ver), system=sys_m,
-        )
+        return self._subtask_gens[self._pick_subtask()]()
 
     def build_eval_suite(self, n_per_family: int = 8, seed: int = 99991) -> List[RLTask]:
         """Deterministic held-out RLVR tasks never sampled during training."""

@@ -184,3 +184,53 @@ def guard_note(guard: Optional[LoopGuard]) -> str:
     if guard.forced_close:
         notes.append(f"reasoning cut at {guard.max_think} tokens")
     return "; ".join(notes)
+
+
+class RepeatDetector:
+    """Detects verbatim loops of >= `threshold` tokens without touching logits.
+
+    Reuses LoopGuard's exact anchor-table matching within a section (resets at
+    special tokens like <|/think|> so echoing a draft in the final answer is
+    allowed). Safe for on-policy RL rollouts: never modifies sampling logits.
+    """
+
+    def __init__(self, threshold: int = 128, anchor: int = 24,
+                 specials: Iterable[int] = ()):
+        if threshold < 1:
+            raise ValueError("threshold must be at least 1")
+        self.threshold = int(threshold)
+        self.anchor = min(int(anchor), self.threshold)
+        self.specials = frozenset(specials)
+        self.reset()
+
+    def reset(self):
+        self._seq: list = []
+        self._next: Dict[tuple, list] = {}
+        self._live: Dict[int, int] = {}
+        self.triggered = False
+
+    def push(self, tid: int) -> bool:
+        """Record a generated token; return True once a verbatim repeat hits threshold."""
+        if tid in self.specials:
+            self._seq.clear()
+            self._next.clear()
+            self._live.clear()
+            return False
+        seq = self._seq
+        live = {p + 1: n + 1 for p, n in self._live.items() if p < len(seq) and seq[p] == tid}
+        seq.append(tid)
+        if len(seq) >= self.anchor:
+            key = tuple(seq[-self.anchor:])
+            here = self._next.setdefault(key, [])
+            for p in here:
+                live.setdefault(p, self.anchor)
+            here.append(len(seq))
+            if len(here) > MAX_MATCHES:
+                del here[0]
+        if len(live) > MAX_MATCHES:
+            live = dict(sorted(live.items(), key=lambda kv: -kv[1])[:MAX_MATCHES])
+        self._live = live
+        if live and max(live.values()) >= self.threshold:
+            self.triggered = True
+            return True
+        return False

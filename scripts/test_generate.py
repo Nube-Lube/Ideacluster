@@ -182,10 +182,43 @@ def test_device(device: str, dtype: torch.dtype):
         check(p2 < p1 * 3.5, f"{tag}: _get_runner replaces old cache cleanly (p1={p1}, p2={p2})")
 
 
+def test_autocast_graph_replay():
+    """Regression test: CUDA graph captured under outer autocast stays valid after
+    temporary weight cache is freed/overwritten and weights move in place."""
+    torch.manual_seed(0)
+    m = _tiny_model(qk_norm=False, seq_len=1024, device="cuda", dtype=torch.float32)
+    ids = torch.randint(0, 256, (1, 40), device="cuda")
+
+    def _run(graph: bool, outer: bool):
+        torch.manual_seed(1)
+        ctx = torch.autocast("cuda", dtype=torch.bfloat16, enabled=outer)
+        with torch.no_grad(), ctx:
+            return m.generate_batch(
+                ids, max_new_tokens=48, num_return_sequences=4,
+                temperature=0.0, use_cudagraph=graph,
+            )["sequences"]
+
+    for outer in (False, True):
+        m.clear_decode_cache()
+        ref1 = _run(False, outer)
+        got1 = _run(True, outer)
+        junk = [torch.randn(1 << 18, device="cuda") for _ in range(16)]
+        with torch.no_grad():
+            for p in m.parameters():
+                p.add_(torch.randn_like(p) * 0.02)
+        del junk
+        ref2 = _run(False, outer)
+        got2 = _run(True, outer)
+        check(got1 == ref1 and got2 == ref2,
+              f"cuda/fp32 outer_autocast={outer}: graph matches eager across buffer reuse & weight update")
+    m.clear_decode_cache()
+
+
 def main() -> int:
     test_device("cpu", torch.float32)
     if torch.cuda.is_available():
         test_device("cuda", torch.bfloat16)
+        test_autocast_graph_replay()
     print("\n" + (f"{len(FAILS)} FAILED" if FAILS else "all generate tests passed"))
     return 1 if FAILS else 0
 

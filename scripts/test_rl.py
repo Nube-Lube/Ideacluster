@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json as _json_mod
 import os
 import sys
 
@@ -15,10 +16,17 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from substrate.config import ModelConfig
+from substrate.loopguard import RepeatDetector
 from substrate.model import SubstrateLM
 from substrate.rl_tasks import (
+    NonAgenticTaskPool,
+    RLTask,
+    _default_calc_env,
+    _t_search,
+    _t_weather,
     contains_standalone_number,
     extract_last_number,
+    safe_calc,
     verify_format,
     verify_number,
     verify_standalone_tool_number,
@@ -26,9 +34,11 @@ from substrate.rl_tasks import (
 from substrate.rl_trainer import (
     RolloutTrace,
     _max_concurrent_seqs,
+    _opt_state_to,
     compute_dr_grpo_advantages,
     dr_grpo_step,
 )
+from substrate.rollout_engine import ContinuousBatchEngine
 
 FAILS = []
 
@@ -161,10 +171,421 @@ def test_grpo_gradient_direction():
     del cap_short, m700
 
 
+def test_repeat_detector():
+    # Period-1 loop triggers at >= 128
+    det1 = RepeatDetector(threshold=128, anchor=24, specials=(999,))
+    hit_at = None
+    for i in range(200):
+        if det1.push(7):
+            hit_at = i + 1
+            break
+    check(hit_at == 129, f"RepeatDetector triggers period-1 loop at exact length ({hit_at})")
+
+    # Period-5 loop triggers at >= 128 repeated tokens
+    det5 = RepeatDetector(threshold=128, anchor=24, specials=(999,))
+    pat = [10, 20, 30, 40, 50]
+    hit5 = None
+    for i in range(250):
+        if det5.push(pat[i % 5]):
+            hit5 = i + 1
+            break
+    check(hit5 is not None and 128 < hit5 <= 140, f"RepeatDetector triggers period-5 loop ({hit5})")
+
+    # Non-repeating sequence does not trigger
+    det_nr = RepeatDetector(threshold=128, anchor=24, specials=(999,))
+    check(not any(det_nr.push(i) for i in range(400)), "RepeatDetector ignores unique sequence")
+
+    # Special token resets detector so echoing draft in final answer never triggers
+    det_sp = RepeatDetector(threshold=128, anchor=24, specials=(999,))
+    draft = [i % 97 for i in range(120)]
+    ok = not any(det_sp.push(t) for t in draft)
+    ok = ok and (not det_sp.push(999))
+    ok = ok and (not any(det_sp.push(t) for t in draft))
+    check(ok, "RepeatDetector resets cleanly across special tokens")
+
+
+def test_dynamic_balance_and_history():
+    class _FakeTok:
+        def encode(self, s):
+            return [ord(c) % 200 for c in s[:16]]
+
+    # Build a minimal pool without reading large external datasets if absent
+    dummy_tools = [{"type": "function", "function": {"name": "calculator"}}]
+    pool = NonAgenticTaskPool(
+        tok=_FakeTok(), tools=dummy_tools, weights={"math": 0.5, "tool": 0.5},
+        seed=123, ngrams_path="data/sft/decontam/__nonexistent__.pkl",
+        dynamic_balance=True, dyn_floor=0.0375, ema_alpha=0.5, cooldown_steps=10,
+    )
+    # Test p*(1-p) with floor=0.0375 balancing
+    pool.subtask_ema["m_order"] = 0.0
+    pool.subtask_ema["m_gcd"] = 0.5
+    ws = dict(pool._subtask_weights())
+    check(abs(ws["m_order"] - pool.subtask_base_w["m_order"] * 0.0375) < 1e-12,
+          "dynamic balance clamps p=0.0 to dyn_floor=0.0375")
+    check(abs(ws["m_gcd"] - pool.subtask_base_w["m_gcd"] * 0.25) < 1e-12,
+          "dynamic balance peaks at p=0.5 (0.25)")
+
+    # Test finite prompt cooldown (0/8) and permanent retire (8/8)
+    gsm_t = RLTask("gsm8k_42", "word", "q", None, lambda a, c, cl: (True, ""), subtask="gsm8k")
+    pool.current_step = 5
+    pool.record_group(gsm_t, 0, 8, step=5)
+    check(not pool._is_prompt_eligible("gsm8k_42"), "0/8 gsm8k prompt enters cooldown")
+    pool.current_step = 14
+    check(not pool._is_prompt_eligible("gsm8k_42"), "0/8 gsm8k prompt stays cooled down at +9 steps")
+    pool.current_step = 15
+    check(pool._is_prompt_eligible("gsm8k_42"), "0/8 gsm8k prompt re-eligible after cooldown_steps")
+
+    pool.record_group(gsm_t, 8, 8, step=15)
+    pool.current_step = 999
+    check(not pool._is_prompt_eligible("gsm8k_42"), "8/8 gsm8k prompt is permanently retired")
+
+    # State dict round-trip
+    sd = pool.state_dict()
+    pool2 = NonAgenticTaskPool(
+        tok=_FakeTok(), tools=dummy_tools, weights={"math": 0.5, "tool": 0.5},
+        seed=999, ngrams_path="data/sft/decontam/__nonexistent__.pkl",
+        dynamic_balance=True, dyn_floor=0.0375, ema_alpha=0.5, cooldown_steps=10,
+    )
+    pool2.load_state_dict(sd)
+    check(pool2.subtask_ema == pool.subtask_ema and pool2.prompt_history == pool.prompt_history
+          and pool2.current_step == pool.current_step,
+          "NonAgenticTaskPool state_dict round-trip preserves EMA, history, and step")
+
+
+class _MiniTok:
+    def __init__(self):
+        self._vocab = {
+            "<|system|>": 1, "<|user|>": 2, "<|assistant|>": 3, "<|tool|>": 4,
+            "<|end|>": 5, "<|think|>": 6, "<|/think|>": 7,
+            "<|tool_call|>": 8, "<|/tool_call|>": 9,
+        }
+        self.tok = self
+
+    def get_vocab(self):
+        return dict(self._vocab)
+
+    def encode(self, text: str):
+        return [10 + (ord(c) % 40) for c in text]
+
+    def decode(self, ids):
+        return "".join(chr(65 + (i % 26)) for i in ids if i >= 10)
+
+
+def test_continuous_engine_and_offload():
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    mtok = _MiniTok()
+    for dev in devices:
+        torch.manual_seed(11)
+        m = SubstrateLM(
+            ModelConfig(d_model=64, n_layers=2, n_heads=4, n_kv_heads=2,
+                        seq_len=1024, vocab_size=128, nope_every=4),
+            native_gqa=False,
+        ).to(dev)
+        with torch.no_grad():
+            for b in m.blocks:
+                b.attn.wo.weight.normal_(0, 0.05)
+                b.ffn.w_down.weight.normal_(0, 0.05)
+
+        eng = ContinuousBatchEngine(
+            train_model=m, tok=mtok, num_slots=4, max_len=256,
+            sync_every=4, loop_threshold=64, temperature=0.0, top_k=0, top_p=1.0,
+        )
+        check(eng.max_tool_turns == 2, f"{dev}: ContinuousBatchEngine defaults to max_tool_turns=2")
+        check(eng.repeat_call_limit == 0, f"{dev}: ContinuousBatchEngine defaults to repeat_call_limit=0")
+
+        # Verify _call_sig ignores argument dict key order
+        from substrate.rollout_engine import _call_sig
+        s1 = _call_sig({"name": "get_weather", "arguments": {"city": "Paris", "units": "metric"}})
+        s2 = _call_sig({"name": "get_weather", "arguments": {"units": "metric", "city": "Paris"}})
+        s3 = _call_sig({"name": "get_weather", "arguments": {"units": "imperial", "city": "Paris"}})
+        check(s1 == s2 and s1 != s3, f"{dev}: _call_sig canonicalizes arg key order")
+
+        # Verify cross-turn RepeatDetector does NOT reset on <end>/<tool_call> (only <|/think|>)
+        xd = RepeatDetector(threshold=128, anchor=24, specials=eng.cross_specials)
+        chunk = [10 + (i % 37) for i in range(40)] + [eng.vocab["<|end|>"]]
+        hit_x = False
+        for _ in range(5):
+            for tid in chunk:
+                if xd.push(tid):
+                    hit_x = True
+                    break
+            if hit_x:
+                break
+        check(hit_x, f"{dev}: cross_detector catches verbatim loops across <|end|> tool turns")
+        # 1. Multi-segment causal prefill (Turn 1 + Turn 2) matches full forward
+        p1 = [2, 12, 13, 14, 15, 5, 3]
+        t1 = [21, 22, 23, 5]
+        t2_prompt = [4, 31, 32, 33, 5, 3]
+        with torch.no_grad():
+            _ = eng._prefill_tokens(0, 0, p1)
+            logits_seg = eng._prefill_tokens(0, len(p1), t1 + t2_prompt)
+            full_ids = torch.tensor([p1 + t1 + t2_prompt], dtype=torch.long, device=dev)
+            logits_full = eng.roll_model(full_ids)[:, -1, :]
+        max_diff = float((logits_seg.float() - logits_full.float()).abs().max().item())
+        tol = 0.25 if dev == "cuda" else 1e-4
+        check(max_diff < tol, f"{dev}: engine Turn-2 causal prefill matches full forward (diff={max_diff:.4g})")
+
+        # 2. Continuous decode (CUDA graph on GPU, eager on CPU) matches single-seq greedy
+        ref_seq = [int(t) for t in eng.roll_model.generate(
+            torch.tensor([p1], dtype=torch.long, device=dev),
+            max_new_tokens=16, temperature=0.0, eos_id=None,
+        )]
+        eng._park_slot(0)
+        l0 = eng._prefill_tokens(0, 0, p1)
+        g_toks = [int(l0.argmax(-1).item())]
+        eng.tok_in[0, 0] = g_toks[0]
+        eng.write_pos[0] = len(p1)
+        eng._set_slot_mask(0, len(p1))
+        for s in (1, 2, 3):
+            eng._park_slot(s)
+        for _ in range(4):  # 4 blocks * sync_every=4 = 16 steps
+            ht, _ = eng._run_block(eng._bucket(len(p1) + 20))
+            for j in range(4):
+                g_toks.append(int(ht[j][0]))
+        g_toks = g_toks[:16]
+        check(g_toks == ref_seq, f"{dev}: ContinuousBatchEngine decode matches single generate()")
+
+        # 3. refresh_weights updates roll_model in-place without re-capturing CUDA graphs
+        n_graphs_before = len(eng.graphs)
+        with torch.no_grad():
+            old_out = eng._prefill_tokens(1, 0, p1).clone()
+            for p in m.parameters():
+                p.add_(torch.randn_like(p) * 0.1)
+            eng.refresh_weights(m)
+            new_out = eng._prefill_tokens(1, 0, p1).clone()
+            full_new = eng.roll_model(torch.tensor([p1], dtype=torch.long, device=dev))[:, -1, :]
+        changed = float((new_out.float() - old_out.float()).abs().max().item())
+        match_new = float((new_out.float() - full_new.float()).abs().max().item())
+        check(changed > 1e-3 and match_new < tol and len(eng.graphs) == n_graphs_before,
+              f"{dev}: refresh_weights updates roll_model without graph re-capture")
+
+        # 4. eval_tasks runs cleanly end-to-end
+        tasks = [
+            RLTask("e1", "math", "abc", None, lambda a, c, cl: (True, "")),
+            RLTask("e2", "math", "defg", None, lambda a, c, cl: (False, "")),
+        ]
+        ev_rolls, ev_tok, _ = eng.eval_tasks(tasks, group_size=2, max_new=12)
+        check(len(ev_rolls) == 4 and ev_tok >= 4, f"{dev}: ContinuousBatchEngine eval_tasks completed ({len(ev_rolls)} rollouts)")
+
+        # 4b. free_kv_cache (before each update) then re-capture, as fit_rl does every step.
+        # Regression: reusing the dead graph-pool handle tripped the allocator's
+        # "use_count > 0" internal assert at capture_begin. The toy model does not
+        # always leave a live block in the pool (the 700m run did), so also require
+        # the handle itself to be fresh after every free.
+        try:
+            fresh = True
+            for _cycle in range(2):
+                old_pool = eng.pool
+                eng.free_kv_cache()
+                fresh = fresh and (eng.pool is None or eng.pool != old_pool)
+                ev2, _, _ = eng.eval_tasks(tasks, group_size=2, max_new=12)
+            ok_cycle = len(ev2) == 4 and fresh
+        except RuntimeError as e:
+            ok_cycle = False
+            print(f"    {dev}: {str(e).splitlines()[0][:120]}")
+        check(ok_cycle, f"{dev}: free_kv_cache -> re-capture cycle runs cleanly")
+
+        # 4c. Partial-rollout _reprefill_slot matches unbroken single-seq greedy decode
+        from substrate.rollout_engine import _SlotState
+        p_ref = [2, 12, 13, 14, 15, 5, 3]
+        ref16 = [int(t) for t in eng.roll_model.generate(
+            torch.tensor([p_ref], dtype=torch.long, device=dev),
+            max_new_tokens=16, temperature=0.0, eos_id=None,
+        )]
+        eng._park_slot(0)
+        l_start = eng._prefill_tokens(0, 0, p_ref)
+        part = [int(l_start.argmax(-1).item())]
+        eng.tok_in[0, 0] = part[0]
+        eng.write_pos[0] = len(p_ref)
+        eng._set_slot_mask(0, len(p_ref))
+        for s in (1, 2, 3):
+            eng._park_slot(s)
+        for _ in range(2):  # 2 * sync_every(4) = 8 more tokens (total 9)
+            ht, _ = eng._run_block(eng._bucket(len(p_ref) + 20))
+            for j in range(4):
+                part.append(int(ht[j][0]))
+        # Simulate optimizer step boundary: free KV + realloc KV + re-prefill partial rollout
+        st_carry = _SlotState(
+            group_id=0,
+            task=RLTask("c1", "math", "abc", None, lambda a, c, cl: (True, "")),
+            sess=None,
+            tokens=list(p_ref) + list(part),
+            gen_mask=[0] * len(p_ref) + [1] * len(part),
+            turn_gen=list(part),
+            turn_idx=0,
+            calls=[],
+            think_tokens=0,
+            ans="",
+            closed=False,
+            next_write_pos=len(p_ref) + len(part) - 1,
+            detector=RepeatDetector(64, 16),
+            total_gen=len(part),
+        )
+        eng.free_kv_cache()
+        eng.ensure_kv_cache()
+        ok_refill = eng._reprefill_slot(0, st_carry)
+        for s in (1, 2, 3):
+            eng._park_slot(s)
+        for _ in range(2):  # 8 more tokens (total 17)
+            ht, _ = eng._run_block(eng._bucket(len(p_ref) + 24))
+            for j in range(4):
+                part.append(int(ht[j][0]))
+        part16 = part[:16]
+        check(ok_refill and part16 == ref16,
+              f"{dev}: _reprefill_slot across free_kv_cache matches unbroken greedy decode")
+
+        # 4d. collect_dapo_step carry-over, staleness expiry, and max_stale_steps=0
+        from substrate.rollout_engine import PromptSession
+        class _DummyPool:
+            def __init__(self):
+                self.n = 0
+                self.recorded = 0
+            def sample_task(self):
+                self.n += 1
+                idx = self.n
+                # Alternate pass/fail so groups have mixed outcome & finish quickly
+                def _ver(_a, _c, _cl, k=idx):
+                    return (k % 2 == 0, "ok")
+                return RLTask(f"t{idx}", "math", "abcd" * (1 + (idx % 2)), None, _ver)
+            def record_group(self, _t, _ok, _tot, _s):
+                self.recorded += 1
+
+        dpool = _DummyPool()
+        eng.clear_carry()
+        eng.temperature = 0.8
+        eng.top_k = 10
+        eng.top_p = 0.95
+        # Verify synthetic partial carry survives free_kv_cache -> picked up -> expired when stale
+        def _mk_carry():
+            ps_d = PromptSession(mtok, 256)
+            p_ids_d, _ = ps_d.prompt("hello", 16)
+            st_o = _SlotState(
+                group_id=900,
+                task=RLTask("old1", "math", "hello", None, lambda a, c, cl: (True, "")),
+                sess=ps_d,
+                tokens=list(p_ids_d) + [20, 21],
+                gen_mask=[0] * len(p_ids_d) + [1, 1],
+                turn_gen=[20, 21],
+                turn_idx=0,
+                calls=[],
+                think_tokens=0,
+                ans="",
+                closed=False,
+                next_write_pos=len(p_ids_d) + 1,
+                detector=RepeatDetector(64, 16),
+                total_gen=2,
+            )
+            return {
+                "active": [st_o],
+                "pending": [],
+                "kept": [],
+                "tasks": {900: st_o.task},
+                "results": {900: []},
+                "expected": {900: 1},
+                "born": {900: 1},
+                "next_gid": 901,
+            }
+
+        eng._carry = _mk_carry()
+        eng.free_kv_cache()
+        _, _, m_carry = eng.collect_dapo_step(
+            dpool, prompts_per_step=1, group_size=2, max_new=12,
+            len_penalty=0.0, max_attempts=4, step_num=2, tool_penalty=4e-3, max_stale_steps=2,
+        )
+        check(m_carry["carry_in_groups"] == 1 and m_carry["stale_dropped"] == 0,
+              f"{dev}: carry-over picks up prior partial group across free_kv_cache")
+
+        # Verify tool_penalty is applied on correct rollouts only (0.0 on wrong)
+        def _mk_tp_carry(ok_flag: bool):
+            ps_tp = PromptSession(mtok, 256)
+            p_ids_tp, _ = ps_tp.prompt("tp", 16)
+            st_tp = _SlotState(
+                group_id=950,
+                task=RLTask("tp1", "tool", "tp", None, lambda a, c, cl, f=ok_flag: (f, "ok")),
+                sess=ps_tp,
+                tokens=list(p_ids_tp) + [20, 5],
+                gen_mask=[0] * len(p_ids_tp) + [1, 1],
+                turn_gen=[20, 5],
+                turn_idx=1,
+                calls=[{"name": "calculator", "arguments": {"expression": "1+1"}}, {"name": "search", "arguments": {"query": "x"}}],
+                think_tokens=0,
+                ans="ok",
+                closed=True,
+                next_write_pos=len(p_ids_tp) + 1,
+                detector=RepeatDetector(64, 16),
+                total_gen=100,
+                ended=False,
+            )
+            return {
+                "active": [st_tp], "pending": [], "kept": [],
+                "tasks": {950: st_tp.task}, "results": {950: []},
+                "expected": {950: 1}, "born": {950: 2}, "next_gid": 951,
+            }
+        eng._carry = _mk_tp_carry(True)
+        _, rolls_ok, _ = eng.collect_dapo_step(
+            dpool, prompts_per_step=1, group_size=2, max_new=12,
+            len_penalty=2e-5, max_attempts=4, step_num=2, tool_penalty=4e-3, max_stale_steps=2,
+        )
+        tp_ok = [r for r in rolls_ok if r.task.task_id == "tp1"]
+        check(
+            len(tp_ok) == 1 and tp_ok[0].correct and abs(tp_ok[0].reward - (1.0 - 2e-5 * tp_ok[0].gen_tokens - 4e-3 * 2)) < 1e-9,
+            f"{dev}: tool_penalty=4e-3 applied per valid call on correct rollout",
+        )
+        eng._carry = _mk_tp_carry(False)
+        _, rolls_fail, _ = eng.collect_dapo_step(
+            dpool, prompts_per_step=1, group_size=2, max_new=12,
+            len_penalty=2e-5, max_attempts=4, step_num=2, tool_penalty=4e-3, max_stale_steps=2,
+        )
+        tp_fail = [r for r in rolls_fail if r.task.task_id == "tp1"]
+        check(
+            len(tp_fail) == 1 and (not tp_fail[0].correct) and tp_fail[0].reward == 0.0,
+            f"{dev}: tool_penalty never applied on wrong rollout (stays 0.0)",
+        )
+
+        eng._carry = _mk_carry()
+        _, _, m_stale = eng.collect_dapo_step(
+            dpool, prompts_per_step=1, group_size=2, max_new=12,
+            len_penalty=0.0, max_attempts=4, step_num=10, max_stale_steps=2,
+        )
+        check(m_stale["stale_dropped"] == 1 and m_stale["carry_in_groups"] == 0,
+              f"{dev}: stale carried group expires cleanly after max_stale_steps")
+
+        eng._carry = _mk_carry()
+        _, _, m_off = eng.collect_dapo_step(
+            dpool, prompts_per_step=1, group_size=2, max_new=12,
+            len_penalty=0.0, max_attempts=4, step_num=2, max_stale_steps=0,
+        )
+        check(m_off["carry_out_groups"] == 0 and m_off["stale_dropped"] == 1,
+              f"{dev}: max_stale_steps=0 disables carry-over cleanly")
+        eng.close()
+
+        # 5. AdamW CPU offload round-trip (especially fused=True on CUDA)
+        if dev == "cuda":
+            opt = torch.optim.AdamW(m.parameters(), lr=1e-3, fused=True)
+            for _step in range(2):
+                x = torch.randint(0, 128, (1, 8), device=dev)
+                loss = m(x).float().square().mean()
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                _opt_state_to(opt, torch.device(dev))
+                opt.step()
+                _opt_state_to(opt, torch.device("cpu"))
+            devs = {
+                st[k].device.type
+                for st in opt.state.values()
+                for k in ("exp_avg", "exp_avg_sq")
+                if k in st
+            }
+            check(devs == {"cpu"}, f"cuda: fused AdamW CPU offload round-trip works (moment devs={devs})")
+
+
 def main() -> int:
     test_verifiers()
     test_dr_grpo_advantages()
     test_grpo_gradient_direction()
+    test_repeat_detector()
+    test_dynamic_balance_and_history()
+    test_continuous_engine_and_offload()
     print("\n" + (f"{len(FAILS)} FAILED" if FAILS else "all RL tests passed"))
     return 1 if FAILS else 0
 
