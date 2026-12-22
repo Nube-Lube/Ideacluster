@@ -60,7 +60,7 @@ def test_verifiers():
     vn_int = verify_number("2")
     check(vn_int("2/1", [], True)[0] and vn_int("2", [], True)[0], "verify_number handles Fraction normalization")
 
-    # Standalone number check rejects substrings ("17" != "7")
+    # Standalone number check rejects substrings ("17" != "7"), allows trailing periods, rejects decimals
     vt = verify_standalone_tool_number(7, "get_weather", {"city": "Paris", "units": "metric"})
     good_call = [{"name": "get_weather", "arguments": {"city": "Paris", "units": "metric"}}]
     bad_units = [{"name": "get_weather", "arguments": {"city": "Paris", "units": "imperial"}}]
@@ -68,6 +68,84 @@ def test_verifiers():
     check(not vt("It is 17 degrees Celsius.", good_call, True)[0], "standalone tool verifier rejects substring 17 for 7")
     check(not vt("It is 7 degrees.", bad_units, True)[0], "standalone tool verifier rejects wrong tool units")
     check(not contains_standalone_number("Year 2017 was warm", 7), "contains_standalone_number avoids substring")
+    check(contains_standalone_number("Opened on December 18, 1897.", 1897), "contains_standalone_number allows trailing period")
+    check(contains_standalone_number("The temperature is 12.", 12), "contains_standalone_number allows sentence-end integer")
+    check(not contains_standalone_number("The value is 1897.5 today", 1897), "contains_standalone_number rejects decimal 1897.5")
+
+    # Strict comma grouping: accept plain and proper thousands, reject misplaced commas
+    check(extract_last_number("Answer: 7,996,640") == 7996640, "extract_last_number accepts valid comma grouping")
+    check(extract_last_number("Answer: 7996640") == 7996640, "extract_last_number accepts plain digits")
+    check(extract_last_number("Answer: 79,966,40") is None, "extract_last_number rejects misplaced comma 79,966,40")
+    check(extract_last_number("\\boxed{1,259,90}") is None, "extract_last_number rejects boxed misplaced comma")
+    check(contains_standalone_number("Total is 872,918.", 872918), "contains_standalone_number accepts valid comma grouping + period")
+    check(not contains_standalone_number("Total is 8,729,18.", 872918), "contains_standalone_number rejects misplaced comma 8,729,18")
+    # A comma ending a clause is punctuation, not part of the number
+    check(extract_last_number("The answer is 44, which is final") == 44, "extract_last_number allows clause comma after 44")
+    check(extract_last_number("That leaves 7,907, as expected.") == 7907, "extract_last_number allows clause comma after 7,907")
+    check(extract_last_number("Answer: 79,966,40, done") is None, "extract_last_number still rejects 79,966,40 before a comma")
+    check(contains_standalone_number("It opened in 1982, after six years.", 1982), "contains_standalone_number allows clause comma after 1982")
+    check(not contains_standalone_number("Total is 1,259,90, roughly.", 125990), "contains_standalone_number still rejects 1,259,90 before a comma")
+
+    # '%' is rejected outright (never modulo), with a hint to use division
+    _pct = _json_mod.loads(safe_calc("15 % 80"))
+    check("error" in _pct and "division" in _pct["error"], "safe_calc rejects '15 % 80' instead of returning modulo 15")
+    check("error" in _json_mod.loads(safe_calc("20% of 120")), "safe_calc rejects '20% of 120'")
+    check(_json_mod.loads(safe_calc("15 / 100 * 80"))["result"] == 12, "safe_calc computes 15 / 100 * 80 = 12")
+
+    # safe_calc normalizes Unicode operators used in prompts (U+2212, U+2013, U+00B7, U+22C5)
+    import json as _json
+    check(_json.loads(safe_calc("5,921 × 247 − 17,821"))["result"] == 5921 * 247 - 17821, "safe_calc handles U+2212 minus and ×")
+    check(_json.loads(safe_calc("10 – 3"))["result"] == 7, "safe_calc handles en-dash U+2013")
+    check(_json.loads(safe_calc("6 · 7"))["result"] == 42 and _json.loads(safe_calc("6 ⋅ 7"))["result"] == 42, "safe_calc handles middle dot / dot operator")
+
+    # Helpful missing-argument errors instead of syntax error or silent ground-truth fallback
+    calc_err = _json.loads(_default_calc_env("calculator", {"query": "2+2"}))["error"]
+    check("expression" in calc_err, f"calculator reports missing 'expression' ({calc_err})")
+    # Universal tool sandbox: get_weather & search work everywhere (never 'unavailable')
+    dw1 = _json.loads(_default_calc_env("get_weather", {"city": "Boston", "units": "metric"}))
+    dw2 = _json.loads(_default_calc_env("get_weather", {"city": "Boston", "units": "metric"}))
+    check("temperature" in dw1 and dw1 == dw2, "default tool env returns deterministic weather")
+    # Physically consistent mock weather: F converted from the city's C, snow only near freezing
+    _cities = ["Boston", "Tokyo", "Lima", "Oslo", "Cairo", "Perth", "Hanoi", "Quito", "Riga", "Dakar"] * 1
+    _cities += [f"Town{i}" for i in range(300)]
+    _ok_conv, _ok_snow = True, True
+    for _c in _cities:
+        _m = _json.loads(_default_calc_env("get_weather", {"city": _c, "units": "metric"}))
+        _i = _json.loads(_default_calc_env("get_weather", {"city": _c, "units": "imperial"}))
+        _ok_conv &= (_i["temperature"] == round(_m["temperature"] * 9 / 5 + 32)
+                     and _m["conditions"] == _i["conditions"] and _m["unit"] == "C" and _i["unit"] == "F")
+        _ok_snow &= (_m["conditions"] != "snow showers" or _m["temperature"] <= 1)
+    check(_ok_conv, "mock weather: imperial is the metric value converted, same conditions")
+    check(_ok_snow, "mock weather: snow only at <= 1 C")
+    import random as _rand0
+    _wt_ok = True
+    for _seed in range(200):
+        _t = _t_weather(_rand0.Random(_seed), [])
+        _city = _t.prompt.split(" in ", 1)[1].split(" right now")[0]
+        _wm = _json.loads(_t.tool_env("get_weather", {"city": _city, "units": "metric"}))
+        _wi = _json.loads(_t.tool_env("get_weather", {"city": _city, "units": "imperial"}))
+        _wt_ok &= (_wi["temperature"] == round(_wm["temperature"] * 9 / 5 + 32)
+                   and (_wm["conditions"] != "snow showers" or _wm["temperature"] <= 1))
+        _asked = "imperial" if "Fahrenheit" in _t.prompt else "metric"
+        _ans = (_wi if _asked == "imperial" else _wm)["temperature"]
+        _wt_ok &= _t.verify(f"It is {_ans} degrees.", [{"name": "get_weather", "arguments": {"city": _city, "units": _asked}}], True)[0]
+        _wrong = "metric" if _asked == "imperial" else "imperial"
+        _wt_ok &= not _t.verify(f"It is {_ans} degrees.", [{"name": "get_weather", "arguments": {"city": _city, "units": _wrong}}], True)[0]
+    check(_wt_ok, "t_weather: units consistent, answer verifies, wrong units still fail")
+    ds = _json.loads(_default_calc_env("search", {"query": "anything"}))
+    check(ds == {"results": []}, "default tool env search returns clean empty results")
+    import random as _rand
+    wt = _t_weather(_rand.Random(1), [])
+    w_err = _json.loads(wt.tool_env("get_weather", {}))["error"]
+    check("city" in w_err, f"get_weather reports missing 'city' ({w_err})")
+    w_u_err = _json.loads(wt.tool_env("get_weather", {"city": "Paris"}))["error"]
+    check("units" in w_u_err, f"get_weather reports missing 'units' ({w_u_err})")
+    st_t = _t_search(_rand.Random(1), [])
+    s_err = _json.loads(st_t.tool_env("search", {}))["error"]
+    check("query" in s_err, f"search reports missing 'query' ({s_err})")
+    # Tool-specific envs still provide all other tools
+    check(_json.loads(wt.tool_env("search", {"query": "x"})) == {"results": []}, "t_weather search works cleanly")
+    check("temperature" in _json.loads(st_t.tool_env("get_weather", {"city": "Rome", "units": "metric"})), "t_search get_weather works cleanly")
 
     # Format verifier requires closed think + min regex matches + non-trivial content
     vf = verify_format({"verify_regex": [r"^\* .+"], "verify_min_matches": 3})
@@ -214,16 +292,33 @@ def test_dynamic_balance_and_history():
     pool = NonAgenticTaskPool(
         tok=_FakeTok(), tools=dummy_tools, weights={"math": 0.5, "tool": 0.5},
         seed=123, ngrams_path="data/sft/decontam/__nonexistent__.pkl",
-        dynamic_balance=True, dyn_floor=0.0375, ema_alpha=0.5, cooldown_steps=10,
+        dynamic_balance=True, dyn_f_low=0.15, dyn_p0=0.80, dyn_k=3.0, dyn_f_hi=0.10,
+        dyn_max_gap=5, ema_alpha=0.5, cooldown_steps=10,
     )
-    # Test p*(1-p) with floor=0.0375 balancing
-    pool.subtask_ema["m_order"] = 0.0
-    pool.subtask_ema["m_gcd"] = 0.5
-    ws = dict(pool._subtask_weights())
-    check(abs(ws["m_order"] - pool.subtask_base_w["m_order"] * 0.0375) < 1e-12,
-          "dynamic balance clamps p=0.0 to dyn_floor=0.0375")
-    check(abs(ws["m_gcd"] - pool.subtask_base_w["m_gcd"] * 0.25) < 1e-12,
-          "dynamic balance peaks at p=0.5 (0.25)")
+    # Every sampled math task must now carry tools + universal tool_env
+    m_task = pool._subtask_gens["m_order"]()
+    check(m_task.tools == dummy_tools and m_task.tool_env is not None,
+          "math tasks receive universal tools and tool_env")
+
+    # Verify sym_taper exact curve values
+    check(abs(pool._sym_taper(0.50) - 1.0) < 1e-12, "sym_taper peaks at p=0.50 (1.0)")
+    check(abs(pool._sym_taper(0.00) - 0.15) < 1e-12, "sym_taper uses f_low=0.15 at p=0.00")
+    check(abs(pool._sym_taper(0.05) - 0.19) < 1e-12, "sym_taper keeps 4p(1-p)=0.19 at p=0.05")
+    check(abs(pool._sym_taper(0.80) - 0.64) < 1e-12, "sym_taper untouched at p=0.80")
+    check(abs(pool._sym_taper(0.85) - (0.51 * 0.75 ** 3)) < 1e-9, f"sym_taper tapers at p=0.85 ({pool._sym_taper(0.85):.4f})")
+    check(abs(pool._sym_taper(0.95) - 0.10) < 1e-12, "sym_taper clamps to f_hi=0.10 at p=0.95")
+
+    # 25% topic mastered (95%) vs 75% at p=0.50 -> ~3.2% share (never collapses to ~0%)
+    wm = 0.25 * pool._sym_taper(0.95)
+    mast_share = wm / (wm + 0.75 * pool._sym_taper(0.50))
+    check(0.030 < mast_share < 0.035, f"mastered 25% topic holds ~3.2% share ({100*mast_share:.1f}%)")
+
+    # Family-level max_gap=5 forces overdue family and updates family_last_step
+    pool.current_step = 10
+    pool.family_last_step = {"math": 5, "tool": 10}
+    picked = pool._pick_subtask()
+    check(pool._subtask_family[picked] == "math" and pool.family_last_step["math"] == 10,
+          f"dyn_max_gap=5 forces overdue 'math' family (picked={picked})")
 
     # Test finite prompt cooldown (0/8) and permanent retire (8/8)
     gsm_t = RLTask("gsm8k_42", "word", "q", None, lambda a, c, cl: (True, ""), subtask="gsm8k")
@@ -239,17 +334,41 @@ def test_dynamic_balance_and_history():
     pool.current_step = 999
     check(not pool._is_prompt_eligible("gsm8k_42"), "8/8 gsm8k prompt is permanently retired")
 
-    # State dict round-trip
+    # State dict round-trip (including family_last_step)
+    pool.family_last_step = {"math": 42, "tool": 41}
     sd = pool.state_dict()
     pool2 = NonAgenticTaskPool(
         tok=_FakeTok(), tools=dummy_tools, weights={"math": 0.5, "tool": 0.5},
         seed=999, ngrams_path="data/sft/decontam/__nonexistent__.pkl",
-        dynamic_balance=True, dyn_floor=0.0375, ema_alpha=0.5, cooldown_steps=10,
+        dynamic_balance=True, dyn_f_low=0.15, dyn_p0=0.80, dyn_k=3.0, dyn_f_hi=0.10,
+        dyn_max_gap=5, ema_alpha=0.5, cooldown_steps=10,
     )
     pool2.load_state_dict(sd)
     check(pool2.subtask_ema == pool.subtask_ema and pool2.prompt_history == pool.prompt_history
-          and pool2.current_step == pool.current_step,
-          "NonAgenticTaskPool state_dict round-trip preserves EMA, history, and step")
+          and pool2.current_step == pool.current_step and pool2.family_last_step == pool.family_last_step,
+          "NonAgenticTaskPool state_dict round-trip preserves EMA, history, step, and family_last_step")
+
+    # Legacy checkpoint without family_last_step defaults cleanly to current_step
+    sd_old = dict(sd)
+    sd_old.pop("family_last_step", None)
+    pool3 = NonAgenticTaskPool(
+        tok=_FakeTok(), tools=dummy_tools, weights={"math": 0.5, "tool": 0.5},
+        seed=999, ngrams_path="data/sft/decontam/__nonexistent__.pkl",
+    )
+    pool3.load_state_dict(sd_old)
+    check(pool3.family_last_step == {"math": pool3.current_step, "tool": pool3.current_step},
+          "legacy pool_state without family_last_step initializes cleanly to current_step")
+
+    # build_eval_suite must cover ALL 4 WORD_GENS even when gsm_eval occupies even slots
+    pool_w = NonAgenticTaskPool(
+        tok=_FakeTok(), tools=dummy_tools, weights={"math": 0.25, "word": 0.75},
+        seed=7, ngrams_path="data/sft/decontam/__nonexistent__.pkl",
+    )
+    pool_w.gsm_eval = [(i, f"Q{i}", str(i)) for i in range(10)]
+    ev_w = pool_w.build_eval_suite(n_per_family=8)
+    w_subs = {t.subtask for t in ev_w if t.family == "word"}
+    check({"gsm8k", "w_change", "w_inventory", "w_trip", "w_discount"}.issubset(w_subs),
+          f"build_eval_suite covers all word subtasks ({sorted(w_subs)})")
 
 
 class _MiniTok:
@@ -290,8 +409,8 @@ def test_continuous_engine_and_offload():
             train_model=m, tok=mtok, num_slots=4, max_len=256,
             sync_every=4, loop_threshold=64, temperature=0.0, top_k=0, top_p=1.0,
         )
-        check(eng.max_tool_turns == 2, f"{dev}: ContinuousBatchEngine defaults to max_tool_turns=2")
-        check(eng.repeat_call_limit == 0, f"{dev}: ContinuousBatchEngine defaults to repeat_call_limit=0")
+        check(eng.max_tool_turns is None, f"{dev}: ContinuousBatchEngine defaults to unlimited tool turns")
+        check(eng.repeat_call_limit == 3, f"{dev}: ContinuousBatchEngine defaults to repeat_call_limit=3")
 
         # Verify _call_sig ignores argument dict key order
         from substrate.rollout_engine import _call_sig

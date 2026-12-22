@@ -53,10 +53,10 @@ def main() -> int:
     ap.add_argument("--top-k", type=int, default=40)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--len-penalty", type=float, default=2e-5, help="per-token penalty on correct rollouts only")
-    ap.add_argument("--tool-penalty", type=float, default=0.0, help="per-tool-call penalty on correct rollouts only")
+    ap.add_argument("--tool-penalty", type=float, default=4e-3, help="per-tool-call penalty on correct rollouts only")
     ap.add_argument("--loss-norm", choices=("dapo", "drgrpo"), default="dapo")
-    ap.add_argument("--rl-mix", default="math=0.25,word=0.15,tool=0.55,format=0.05",
-                    help="task family weights (e.g. 'math=0.25,word=0.15,tool=0.55,format=0.05')")
+    ap.add_argument("--rl-mix", default="math=0.10,word=0.30,tool=0.55,format=0.05",
+                    help="task family weights (e.g. 'math=0.10,word=0.30,tool=0.55,format=0.05')")
     ap.add_argument("--include-tau", action="store_true", help="do not filter tau-bench domain keywords from formatting")
     ap.add_argument("--eval-every", type=int, default=None)
     ap.add_argument("--save-every", type=int, default=None)
@@ -66,7 +66,11 @@ def main() -> int:
     ap.add_argument("--loop-threshold", type=int, default=128, help="verbatim repeat length that aborts looping rollouts (score 0)")
     ap.add_argument("--no-continuous", action="store_true", help="disable continuous batching (use legacy generate_batch)")
     ap.add_argument("--no-offload-opt", action="store_true", help="keep AdamW state on GPU during rollouts/backward")
-    ap.add_argument("--dyn-floor", type=float, default=0.0375, help="minimum weight multiplier on p(1-p) balancing")
+    ap.add_argument("--dyn-f-low", type=float, default=0.15, help="floor on 4p(1-p) before mastery taper")
+    ap.add_argument("--dyn-p0", type=float, default=0.80, help="pass rate where cubic mastery taper begins")
+    ap.add_argument("--dyn-k", type=float, default=3.0, help="exponent of mastery taper ((1-p)/(1-p0))^k")
+    ap.add_argument("--dyn-f-hi", type=float, default=0.10, help="minimum weight multiplier once mastered")
+    ap.add_argument("--dyn-max-gap", type=int, default=5, help="max steps any task family may go unsampled (0 disables)")
     ap.add_argument("--no-dynamic-balance", action="store_true", help="disable dynamic subtask balancing & keep static weights")
     ap.add_argument("--cooldown-steps", type=int, default=10, help="steps to cool down 0/G finite prompts (gsm8k/format)")
     ap.add_argument("--max-stale-steps", type=int, default=2, help="carry unfinished DAPO groups across up to N optimizer steps (0 disables)")
@@ -100,7 +104,11 @@ def main() -> int:
         max_prompt_tokens=max_prompt_tok,
         exclude_tau=not args.include_tau,
         dynamic_balance=not args.no_dynamic_balance,
-        dyn_floor=args.dyn_floor,
+        dyn_f_low=args.dyn_f_low,
+        dyn_p0=args.dyn_p0,
+        dyn_k=args.dyn_k,
+        dyn_f_hi=args.dyn_f_hi,
+        dyn_max_gap=args.dyn_max_gap,
         cooldown_steps=args.cooldown_steps,
     )
     print(f"[rl] task pool ready: mix={pool.weights} | gsm_train={len(pool.gsm_train)} "

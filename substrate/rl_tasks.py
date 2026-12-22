@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import glob
+import hashlib
 import json
 import math
 import operator
@@ -69,7 +70,24 @@ def eval_frac(node: ast.AST, used: Optional[List[int]] = None) -> Fraction:
 def safe_calc(expr: str) -> str:
     """Safe AST calculator tool returning JSON string result."""
     try:
-        clean = expr.replace("^", "**").replace("×", "*").replace("÷", "/").replace(",", "").strip()
+        clean = (
+            str(expr)
+            .replace("^", "**")
+            .replace("×", "*")
+            .replace("÷", "/")
+            .replace("−", "-")
+            .replace("–", "-")
+            .replace("·", "*")
+            .replace("⋅", "*")
+            .replace(",", "")
+            .strip()
+        )
+        if not clean:
+            return json.dumps({"error": "empty expression"})
+        if "%" in clean:
+            # Never modulo: "15 % 80" meant as a percentage would silently return 15.
+            return json.dumps({"error": "'%' is not supported; write percentages as division, "
+                                        "e.g. 15% of 80 -> 15 / 100 * 80"})
         val = eval_frac(ast.parse(clean, mode="eval"))
         if val.denominator == 1:
             return json.dumps({"expression": expr, "result": int(val.numerator)})
@@ -78,39 +96,59 @@ def safe_calc(expr: str) -> str:
         return json.dumps({"error": str(e)})
 
 
+_VALID_GROUPED_NUM_RE = re.compile(r"^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:/\d+|\.\d+)?$")
+
+
+def _parse_strict_number(raw: str) -> Optional[Fraction]:
+    """Parse plain digits or properly grouped Western thousands numbers; reject '79,966,40'."""
+    s = raw.strip()
+    if not _VALID_GROUPED_NUM_RE.match(s):
+        return None
+    try:
+        return Fraction(s.replace(",", ""))
+    except Exception:
+        return None
+
+
 def money_round(val: Decimal) -> str:
     """Round currency cleanly with ROUND_HALF_UP to two decimal places."""
     return f"{val.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
 
 
 def extract_last_number(text: str) -> Optional[Fraction]:
-    """Extract the final number or simple fraction (preferring \\boxed{...})."""
+    """Extract the final number or simple fraction (preferring \\boxed{...}).
+
+    Accepts plain digits or properly grouped commas (e.g. 7,996,640 or 7996640);
+    rejects misplaced comma groupings like 79,966,40.
+    """
     boxed = re.findall(r"\\boxed\{([^{}]+)\}", text)
     if boxed:
-        cand = boxed[-1].replace(",", "").replace("$", "").strip()
-        try:
-            return Fraction(cand)
-        except Exception:
-            pass
-    # Match signed integer, fraction a/b, or decimal (without swallowing trailing punctuation)
+        cand = boxed[-1].replace("$", "").strip().rstrip(",")
+        parsed = _parse_strict_number(cand)
+        if parsed is not None:
+            return parsed
+        if "," in cand:
+            return None
+    # Match signed integer, fraction a/b, or decimal. [\d,]* also takes in a comma
+    # that ends a clause ("44, which" -> "44,"); strip it so a correct answer is
+    # not rejected as a misgrouped number.
     nums = re.findall(r"-?\d[\d,]*(?:/\d+|\.\d+)?", text)
     if not nums:
         return None
-    try:
-        return Fraction(nums[-1].replace(",", ""))
-    except Exception:
-        return None
+    return _parse_strict_number(nums[-1].rstrip(","))
 
 
 def contains_standalone_number(text: str, target: int | Fraction) -> bool:
-    """True if target appears as an exact standalone numeric token (not a substring like 17 for 7)."""
+    """True if target appears as an exact standalone numeric token.
+
+    Allows trailing sentence periods (e.g. '1897.') while rejecting substrings
+    ('17' for '7'), decimals ('1897.5'), and misplaced commas ('1,259,90').
+    """
     exp = Fraction(target)
-    for tok in re.findall(r"(?<![\w.])(-?\d[\d,]*(?:\.\d+)?)(?![\w.])", text):
-        try:
-            if Fraction(tok.replace(",", "")) == exp:
-                return True
-        except Exception:
-            continue
+    for tok in re.findall(r"(?<![\w.])(-?\d[\d,]*(?:\.\d+)?)(?![\w]|\.\d)", text):
+        parsed = _parse_strict_number(tok.rstrip(","))   # "1982, after" -> "1982"
+        if parsed is not None and parsed == exp:
+            return True
     return False
 
 
@@ -294,75 +332,75 @@ class RLTask:
 
 # ---- Synthetic generators --------------------------------------------------
 
-def _m_order(rng: random.Random) -> RLTask:
+def _m_order(rng: random.Random, tools: Optional[List[dict]] = None) -> RLTask:
     a, b, c, d, e = (rng.randint(2, 14) for _ in range(5))
     return RLTask("m_order", "math", f"Compute {a * e} - {b} × {c} + {d * e} ÷ {e}.",
-                  None, verify_number(a * e - b * c + d))
+                  tools, verify_number(a * e - b * c + d), tool_env=_default_calc_env)
 
 
-def _m_fraction(rng: random.Random) -> RLTask:
+def _m_fraction(rng: random.Random, tools: Optional[List[dict]] = None) -> RLTask:
     a, b, c, d = rng.randint(1, 6), rng.randint(2, 11), rng.randint(1, 6), rng.randint(2, 11)
     r = Fraction(a, b) + Fraction(c, d)
     return RLTask("m_fraction", "math",
                   f"What is {a}/{b} + {c}/{d}? Give the answer as a fraction in lowest terms.",
-                  None, verify_number(r))
+                  tools, verify_number(r), tool_env=_default_calc_env)
 
 
-def _m_percent(rng: random.Random) -> RLTask:
+def _m_percent(rng: random.Random, tools: Optional[List[dict]] = None) -> RLTask:
     p = rng.choice([5, 10, 12, 15, 20, 25, 30, 40, 60, 75])
     n = rng.choice([20, 40, 50, 60, 80, 120, 200, 300, 360])
     return RLTask("m_percent", "math", f"What is {p}% of {n}?",
-                  None, verify_number(Fraction(p * n, 100)))
+                  tools, verify_number(Fraction(p * n, 100)), tool_env=_default_calc_env)
 
 
-def _m_linear(rng: random.Random) -> RLTask:
+def _m_linear(rng: random.Random, tools: Optional[List[dict]] = None) -> RLTask:
     x, a, c = rng.randint(-12, 14), rng.randint(3, 11), rng.randint(1, 2)
     b = rng.randint(-25, 25)
     d = a * x + b - c * x
     cx = "x" if c == 1 else f"{c}x"
     return RLTask("m_linear", "math",
                   f"Solve for x: {a}x {'+' if b >= 0 else '-'} {abs(b)} = {cx} {'+' if d >= 0 else '-'} {abs(d)}.",
-                  None, verify_number(x))
+                  tools, verify_number(x), tool_env=_default_calc_env)
 
 
-def _m_remainder(rng: random.Random) -> RLTask:
+def _m_remainder(rng: random.Random, tools: Optional[List[dict]] = None) -> RLTask:
     n, k = rng.randint(30, 220), rng.randint(3, 15)
     return RLTask("m_remainder", "math",
                   f"What is the remainder when {n} is divided by {k}?",
-                  None, verify_number(n % k))
+                  tools, verify_number(n % k), tool_env=_default_calc_env)
 
 
-def _m_units(rng: random.Random) -> RLTask:
+def _m_units(rng: random.Random, tools: Optional[List[dict]] = None) -> RLTask:
     h = rng.choice([1.5, 2.25, 2.5, 3.25, 3.75, 4.5, 4.75])
     return RLTask("m_units", "math", f"How many minutes are in {h} hours?",
-                  None, verify_number(int(h * 60)))
+                  tools, verify_number(int(h * 60)), tool_env=_default_calc_env)
 
 
-def _m_mean(rng: random.Random) -> RLTask:
+def _m_mean(rng: random.Random, tools: Optional[List[dict]] = None) -> RLTask:
     xs = [rng.randint(4, 35) for _ in range(4)]
     xs[-1] += (4 - sum(xs) % 4) % 4
     return RLTask("m_mean", "math",
                   f"What is the average of {', '.join(map(str, xs))}?",
-                  None, verify_number(sum(xs) // 4))
+                  tools, verify_number(sum(xs) // 4), tool_env=_default_calc_env)
 
 
-def _m_power(rng: random.Random) -> RLTask:
+def _m_power(rng: random.Random, tools: Optional[List[dict]] = None) -> RLTask:
     b, e = rng.choice([(2, rng.randint(5, 11)), (3, rng.randint(2, 6)), (rng.randint(11, 22), 2)])
     return RLTask("m_power", "math", f"What is {b}^{e}?",
-                  None, verify_number(b ** e))
+                  tools, verify_number(b ** e), tool_env=_default_calc_env)
 
 
-def _m_signed(rng: random.Random) -> RLTask:
+def _m_signed(rng: random.Random, tools: Optional[List[dict]] = None) -> RLTask:
     a, b, c = rng.randint(-30, -1), rng.randint(1, 40), rng.randint(1, 40)
     return RLTask("m_signed", "math", f"What is {a} + {b} - {c}?",
-                  None, verify_number(a + b - c))
+                  tools, verify_number(a + b - c), tool_env=_default_calc_env)
 
 
-def _m_gcd(rng: random.Random) -> RLTask:
+def _m_gcd(rng: random.Random, tools: Optional[List[dict]] = None) -> RLTask:
     g = rng.randint(2, 12)
     a, b = g * rng.randint(2, 9), g * rng.randint(2, 9)
     return RLTask("m_gcd", "math", f"What is the greatest common divisor of {a} and {b}?",
-                  None, verify_number(math.gcd(a, b)))
+                  tools, verify_number(math.gcd(a, b)), tool_env=_default_calc_env)
 
 
 MATH_GENS = [
@@ -371,10 +409,54 @@ MATH_GENS = [
 ]
 
 
+_MOCK_CONDS = ("clear", "overcast", "light rain", "fog", "snow showers")
+
+
+def _conds_for(temp_c: int) -> Tuple[str, ...]:
+    """Weather conditions plausible at temp_c: snow only near freezing, no fog in heat."""
+    if temp_c <= 1:
+        return ("snow showers", "overcast", "clear", "fog")
+    if temp_c >= 25:
+        return ("clear", "overcast", "light rain")
+    return ("clear", "overcast", "light rain", "fog")
+
+
+def _c_to_units(temp_c: int, units: str) -> int:
+    return temp_c if units == "metric" else round(temp_c * 9 / 5 + 32)
+
+
+def _mock_weather(city: str, units: str) -> Dict[str, Any]:
+    """Deterministic weather for any city: one Celsius value per city, Fahrenheit converted
+    from it, and conditions consistent with the temperature."""
+    h = int.from_bytes(hashlib.blake2b(city.strip().lower().encode("utf-8"), digest_size=4).digest(), "little")
+    temp_c = -5 + (h % 39)
+    conds = _conds_for(temp_c)
+    return {"city": city.strip(), "temperature": _c_to_units(temp_c, units),
+            "unit": "C" if units == "metric" else "F",
+            "conditions": conds[(h >> 8) % len(conds)], "humidity": 30 + ((h >> 12) % 66)}
+
+
 def _default_calc_env(name: str, args: Dict[str, Any]) -> str:
+    """Universal tool sandbox: calculator, get_weather, and search always functional."""
     if name == "calculator":
-        return safe_calc(str(args.get("expression", "")))
-    return json.dumps({"error": f"tool {name!r} unavailable for this task"})
+        if not isinstance(args, dict) or not str(args.get("expression", "")).strip():
+            return json.dumps({"error": "missing required argument 'expression'"})
+        return safe_calc(str(args["expression"]))
+    if name == "get_weather":
+        if not isinstance(args, dict) or not str(args.get("city", "")).strip():
+            return json.dumps({"error": "missing required argument 'city'"})
+        if not str(args.get("units", "")).strip():
+            return json.dumps({"error": "missing required argument 'units' ('metric' or 'imperial')"})
+        c = str(args["city"]).strip()
+        u = str(args["units"]).strip().lower()
+        if u not in ("metric", "imperial"):
+            return json.dumps({"error": f"invalid units {u!r}; expected 'metric' or 'imperial'"})
+        return json.dumps(_mock_weather(c, u))
+    if name == "search":
+        if not isinstance(args, dict) or not str(args.get("query", "")).strip():
+            return json.dumps({"error": "missing required argument 'query'"})
+        return json.dumps({"results": []})
+    return json.dumps({"error": f"unknown tool {name!r}"})
 
 
 def _w_change(rng: random.Random, tools: List[dict]) -> RLTask:
@@ -468,22 +550,29 @@ def _t_calc(rng: random.Random, tools: List[dict]) -> RLTask:
 def _t_weather(rng: random.Random, tools: List[dict], cities: List[str] = TRAIN_CITIES) -> RLTask:
     city = rng.choice(cities)
     units = rng.choice(["metric", "imperial"])
-    temp = rng.randint(-5, 33) if units == "metric" else rng.randint(23, 92)
-    cond = rng.choice(["light rain", "clear", "overcast", "snow showers", "fog"])
+    temp_c = rng.randint(-5, 33)
+    temp = _c_to_units(temp_c, units)            # the answer, in the units the prompt asks for
+    cond = rng.choice(_conds_for(temp_c))
     hum = rng.randint(30, 95)
     unit_name = "Celsius" if units == "metric" else "Fahrenheit"
 
     def _env(name: str, args: Dict[str, Any]) -> str:
         if name == "get_weather":
-            c = str(args.get("city", city))
-            u = str(args.get("units", units)).lower()
-            if c.strip().lower() == city.lower() and u == units:
-                return json.dumps({"city": city, "temperature": temp, "unit": unit_name[0],
+            if not isinstance(args, dict) or not str(args.get("city", "")).strip():
+                return json.dumps({"error": "missing required argument 'city'"})
+            if not str(args.get("units", "")).strip():
+                return json.dumps({"error": "missing required argument 'units' ('metric' or 'imperial')"})
+            c = str(args["city"])
+            u = str(args["units"]).strip().lower()
+            if u not in ("metric", "imperial"):
+                return json.dumps({"error": f"invalid units {u!r}; expected 'metric' or 'imperial'"})
+            if c.strip().lower() == city.lower():
+                # Truthful in either unit; asking for the wrong units still fails the
+                # verifier's argument check, so no reward leaks.
+                return json.dumps({"city": city, "temperature": _c_to_units(temp_c, u),
+                                   "unit": "C" if u == "metric" else "F",
                                    "conditions": cond, "humidity": hum})
-            # Return shifted value if caller requested wrong units/city so cheating fails
-            return json.dumps({"city": c, "temperature": temp + (17 if u != units else 0),
-                               "unit": "C" if u == "metric" else "F",
-                               "conditions": cond, "humidity": hum})
+            return json.dumps(_mock_weather(c, u))
         return _default_calc_env(name, args)
 
     return RLTask(
@@ -501,6 +590,8 @@ def _t_search(rng: random.Random, tools: List[dict], places: List[Tuple[str, str
 
     def _env(name: str, args: Dict[str, Any]) -> str:
         if name == "search":
+            if not isinstance(args, dict) or not str(args.get("query", "")).strip():
+                return json.dumps({"error": "missing required argument 'query'"})
             return json.dumps({"results": [
                 {"title": f"{place[4:]} - history", "url": "https://example.org/a",
                  "snippet": f"{place[4:]} in {town} opened to the public in {year} after six years of construction."},
@@ -534,17 +625,27 @@ class NonAgenticTaskPool:
         exclude_tau: bool = True,
         eval_holdout_per_source: int = 100,
         dynamic_balance: bool = True,
-        dyn_floor: float = 0.0375,
+        dyn_f_low: float = 0.15,
+        dyn_p0: float = 0.80,
+        dyn_k: float = 3.0,
+        dyn_f_hi: float = 0.10,
+        dyn_max_gap: int = 5,
         ema_alpha: float = 0.15,
         cooldown_steps: int = 10,
     ):
         self.tok = tok
         self.tools = tools
         self.rng = random.Random(seed)
-        self.weights = weights or {"math": 0.25, "word": 0.15, "tool": 0.55, "format": 0.05}
+        self.weights = weights or {"math": 0.10, "word": 0.30, "tool": 0.55, "format": 0.05}
         self.max_prompt_tokens = int(max_prompt_tokens)
         self.dynamic_balance = bool(dynamic_balance)
-        self.dyn_floor = float(dyn_floor)
+        self.dyn_f_low = float(dyn_f_low)
+        self.dyn_p0 = float(dyn_p0)
+        self.dyn_k = float(dyn_k)
+        self.dyn_f_hi = float(dyn_f_hi)
+        self.dyn_max_gap = int(dyn_max_gap)
+        if not (0.0 <= self.dyn_p0 < 1.0):
+            raise ValueError("dyn_p0 must be in [0, 1)")
         self.ema_alpha = float(ema_alpha)
         self.cooldown_steps = int(cooldown_steps)
         dc = load_decontam_index(ngrams_path)
@@ -615,7 +716,7 @@ class NonAgenticTaskPool:
             mw = float(self.weights["math"]) / len(MATH_GENS)
             for gen in MATH_GENS:
                 name = gen.__name__.lstrip("_")
-                self._subtask_gens[name] = lambda g=gen: g(self.rng)
+                self._subtask_gens[name] = lambda g=gen: g(self.rng, self.tools)
                 self._subtask_family[name] = "math"
                 self.subtask_base_w[name] = mw
         if self.weights.get("word", 0) > 0:
@@ -651,13 +752,24 @@ class NonAgenticTaskPool:
         self.subtask_counts: Dict[str, int] = {k: 0 for k in self.subtask_base_w}
         self.prompt_history: Dict[str, Dict[str, Any]] = {}
         self.current_step: int = 0
+        self.family_last_step: Dict[str, int] = {f: 0 for f in self._active_families}
+
+    def _sym_taper(self, p: float) -> float:
+        """Peak-normalized 4p(1-p) with floor f_low, cubic mastery taper above p0, floor f_hi."""
+        p = min(1.0, max(0.0, float(p)))
+        base = max(self.dyn_f_low, 4.0 * p * (1.0 - p))
+        if p <= self.dyn_p0:
+            taper = 1.0
+        else:
+            taper = ((1.0 - p) / (1.0 - self.dyn_p0)) ** self.dyn_k
+        return max(self.dyn_f_hi, base * taper)
 
     def _subtask_weights(self) -> List[Tuple[str, float]]:
         out: List[Tuple[str, float]] = []
         for k, base_w in self.subtask_base_w.items():
             if self.dynamic_balance:
                 p_k = self.subtask_ema.get(k, 0.5)
-                w = base_w * max(self.dyn_floor, p_k * (1.0 - p_k))
+                w = base_w * self._sym_taper(p_k)
             else:
                 w = base_w
             out.append((k, w))
@@ -674,7 +786,27 @@ class NonAgenticTaskPool:
         return items[-1][0]
 
     def _pick_subtask(self) -> str:
-        return self._pick_weighted(self._subtask_weights())
+        items = self._subtask_weights()
+        if self.dyn_max_gap > 0 and self.family_last_step:
+            overdue = [
+                (self.current_step - self.family_last_step.get(f, self.current_step), f)
+                for f in self._active_families
+                if (self.current_step - self.family_last_step.get(f, self.current_step)) >= self.dyn_max_gap
+            ]
+            if overdue:
+                max_gap = max(g for g, _ in overdue)
+                tied = [f for g, f in overdue if g == max_gap]
+                fam = self.rng.choice(tied)
+                fam_items = [(k, w) for k, w in items if self._subtask_family.get(k) == fam]
+                if fam_items:
+                    chosen = self._pick_weighted(fam_items)
+                    self.family_last_step[fam] = self.current_step
+                    return chosen
+        chosen = self._pick_weighted(items)
+        fam = self._subtask_family.get(chosen)
+        if fam is not None:
+            self.family_last_step[fam] = self.current_step
+        return chosen
 
     def _is_prompt_eligible(self, task_id: str) -> bool:
         rec = self.prompt_history.get(task_id)
@@ -704,13 +836,13 @@ class NonAgenticTaskPool:
             idx, sys_m, usr_m, ver = self.rng.choice(self.fmt_train)
             tid = f"fmt_{ver.get('pattern_id', 'x')}_{idx}"
             if self._is_prompt_eligible(tid):
-                return RLTask(tid, "format", usr_m, None, verify_format(ver),
-                              system=sys_m, subtask="format")
+                return RLTask(tid, "format", usr_m, self.tools, verify_format(ver),
+                              tool_env=_default_calc_env, system=sys_m, subtask="format")
         cands = [row for row in self.fmt_train
                  if self._is_prompt_eligible(f"fmt_{row[3].get('pattern_id', 'x')}_{row[0]}")]
         idx, sys_m, usr_m, ver = self.rng.choice(cands if cands else self.fmt_train)
-        return RLTask(f"fmt_{ver.get('pattern_id', 'x')}_{idx}", "format", usr_m, None,
-                      verify_format(ver), system=sys_m, subtask="format")
+        return RLTask(f"fmt_{ver.get('pattern_id', 'x')}_{idx}", "format", usr_m, self.tools,
+                      verify_format(ver), tool_env=_default_calc_env, system=sys_m, subtask="format")
 
     def record_group(self, task: RLTask, n_ok: int, n_total: int, step: Optional[int] = None):
         """Update subtask EMA and finite-prompt cooldown/retire history after a group finishes."""
@@ -750,6 +882,7 @@ class NonAgenticTaskPool:
             "subtask_counts": dict(self.subtask_counts),
             "prompt_history": dict(self.prompt_history),
             "current_step": int(self.current_step),
+            "family_last_step": dict(self.family_last_step),
         }
 
     def load_state_dict(self, state: Dict[str, Any]):
@@ -769,6 +902,14 @@ class NonAgenticTaskPool:
             self.prompt_history = dict(state["prompt_history"])
         if "current_step" in state:
             self.current_step = int(state["current_step"])
+        if "family_last_step" in state:
+            for f in self._active_families:
+                if f in state["family_last_step"]:
+                    self.family_last_step[f] = int(state["family_last_step"][f])
+                else:
+                    self.family_last_step[f] = self.current_step
+        else:
+            self.family_last_step = {f: self.current_step for f in self._active_families}
 
     def sample_task(self) -> RLTask:
         return self._subtask_gens[self._pick_subtask()]()
@@ -778,14 +919,18 @@ class NonAgenticTaskPool:
         erng = random.Random(seed)
         suite: List[RLTask] = []
         for i in range(n_per_family):
-            suite.append(MATH_GENS[i % len(MATH_GENS)](erng))
+            suite.append(MATH_GENS[i % len(MATH_GENS)](erng, self.tools))
+        g_idx = 0
+        w_idx = 0
         for i in range(n_per_family):
             if self.gsm_eval and i % 2 == 0:
-                idx, q, ans = self.gsm_eval[i % len(self.gsm_eval)]
+                idx, q, ans = self.gsm_eval[g_idx % len(self.gsm_eval)]
+                g_idx += 1
                 suite.append(RLTask(f"eval_gsm8k_{idx}", "word", q, self.tools,
                                     verify_number(ans), tool_env=_default_calc_env))
             else:
-                suite.append(WORD_GENS[i % len(WORD_GENS)](erng, self.tools))
+                suite.append(WORD_GENS[w_idx % len(WORD_GENS)](erng, self.tools))
+                w_idx += 1
         for i in range(n_per_family):
             r = i % 3
             if r == 0:
@@ -799,6 +944,7 @@ class NonAgenticTaskPool:
                 idx, sys_m, usr_m, ver = self.fmt_eval[i]
                 suite.append(RLTask(
                     f"eval_fmt_{ver.get('pattern_id', 'x')}_{idx}",
-                    "format", usr_m, None, verify_format(ver), system=sys_m,
+                    "format", usr_m, self.tools, verify_format(ver),
+                    tool_env=_default_calc_env, system=sys_m,
                 ))
         return suite

@@ -137,9 +137,9 @@ def sample_prompt_groups(
     top_k: int,
     top_p: float,
     len_penalty: float,
-    tool_penalty: float = 0.0,
+    tool_penalty: float = 4e-3,
     prompts_per_call: int = 2,
-    max_tool_turns: Optional[int] = 2,
+    max_tool_turns: Optional[int] = None,
     use_cudagraph: bool = True,
     amp: bool = True,
 ) -> Tuple[List[List[RolloutTrace]], int, float]:
@@ -260,7 +260,7 @@ def sample_prompt_groups(
                         continue
                     st["sess"].commit(st["last_gen"])
                     tool_outs = [st["task"].tool_env(c["name"], c.get("arguments") or {}) for c in valid_calls]
-                    rem_budget = min(max_new - sum(st["gen_mask"]), seq_len - len(st["tokens"]) - 64)
+                    rem_budget = min(max_new - sum(st["gen_mask"]), seq_len - len(st["tokens"]) - 256)
                     ids2, overflow = st["sess"].tool_prompt(tool_outs, max(64, rem_budget))
                     if overflow or len(ids2) >= seq_len - 32:
                         st["done"] = True
@@ -511,7 +511,7 @@ def fit_rl(
     top_k: int = 40,
     top_p: float = 0.95,
     len_penalty: float = 2e-5,
-    tool_penalty: float = 0.0,
+    tool_penalty: float = 4e-3,
     loss_norm: str = "dapo",
     prompts_per_call: int = 2,
     max_dapo_attempts_mult: int = 4,
@@ -582,8 +582,8 @@ def fit_rl(
     eval_suite = pool.build_eval_suite(n_per_family=eval_n_per_family)
 
     engine: Optional[ContinuousBatchEngine] = None
-    # Give >= 1024 tokens above max_new (so 8192 -> 9216, matching rlvr-0 steps 11-60)
-    engine_max_len = min(cfg.model.seq_len, ((max_new + 1024 + 1023) // 1024) * 1024)
+    # Give >= 2048 tokens above max_new (so 8192 -> 10240, leaving 1536 prompt tokens instead of 512)
+    engine_max_len = min(cfg.model.seq_len, ((max_new + 2048 + 1023) // 1024) * 1024)
     if use_continuous and device.type == "cuda":
         n_slots = int(engine_slots) if engine_slots else _auto_engine_slots(
             model, engine_max_len, do_offload, amp=True,
@@ -623,7 +623,8 @@ def fit_rl(
     )
     print(f"[rl] {cfg.name}: {np_count/1e6:.1f}M params | seq={cfg.model.seq_len} max_new={max_new} | "
           f"G={group_size} prompts/step={prompts_per_step} | lr={cfg.train.lr:.2e} norm={loss_norm} | "
-          f"dyn={pool.dynamic_balance} floor={pool.dyn_floor} | {eng_info}", flush=True)
+          f"len_pen={len_penalty:.1e} tool_pen={tool_penalty:.1e} | "
+          f"dyn={pool.dynamic_balance} sym_taper(low={pool.dyn_f_low},p0={pool.dyn_p0},k={pool.dyn_k},hi={pool.dyn_f_hi},gap={pool.dyn_max_gap}) | {eng_info}", flush=True)
 
     guard = InterruptGuard(quiet=False)
     guard.install()

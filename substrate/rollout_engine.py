@@ -182,12 +182,12 @@ class ContinuousBatchEngine:
         train_model: SubstrateLM,
         tok,
         num_slots: int = 32,
-        max_len: int = 9216,
+        max_len: int = 10240,
         sync_every: int = 8,
         loop_threshold: int = 128,
         loop_anchor: int = 24,
-        max_tool_turns: Optional[int] = 2,
-        repeat_call_limit: int = 0,
+        max_tool_turns: Optional[int] = None,
+        repeat_call_limit: int = 3,
         temperature: float = 0.8,
         top_k: int = 40,
         top_p: float = 0.95,
@@ -609,7 +609,7 @@ class ContinuousBatchEngine:
         len_penalty: float,
         max_attempts: int,
         step_num: int,
-        tool_penalty: float = 0.0,
+        tool_penalty: float = 4e-3,
         max_stale_steps: int = 2,
         on_group_done: Optional[Callable[[int, int, int, int, int, float], None]] = None,
         fallback_fn: Optional[Callable[[RLTask], Tuple[List[EngineRollout], int, float]]] = None,
@@ -839,7 +839,7 @@ class ContinuousBatchEngine:
             st.sess.commit(st.turn_gen)
             t_tp = time.perf_counter()
             tool_outs = [st.task.tool_env(c["name"], c.get("arguments") or {}) for c in valid_calls]
-            rem_b = min(max_new - st.total_gen, self.max_len - eos_kv_pos - 64)
+            rem_b = min(max_new - st.total_gen, self.max_len - eos_kv_pos - 256)
             ids2, overflow = st.sess.tool_prompt(tool_outs, max(32, rem_b))
             if overflow or len(ids2) + 8 >= self.max_len or len(ids2) <= len(st.tokens):
                 return False
@@ -864,6 +864,10 @@ class ContinuousBatchEngine:
             st.next_write_pos = new_wp
             st.detector.reset()
             st.detector.push(tok0)
+            if st.cross_detector.push(tok0):
+                st.loop_aborted = True
+                st.ended = False
+                return False
             if tok0 == self.end_id:
                 st.ended = True
                 return False
@@ -905,7 +909,7 @@ class ContinuousBatchEngine:
                     st.gen_mask.append(1)
                     st.total_gen += 1
                     tot_gen_tok += 1
-                    if st.detector.push(tid):
+                    if st.detector.push(tid) or st.cross_detector.push(tid):
                         st.loop_aborted = True
                         st.ended = False
                         done_now = True
@@ -1081,7 +1085,7 @@ class ContinuousBatchEngine:
             st.calls.extend(calls)
             st.sess.commit(st.turn_gen)
             tool_outs = [st.task.tool_env(c["name"], c.get("arguments") or {}) for c in valid_calls]
-            rem_b = min(max_new - st.total_gen, self.max_len - eos_kv_pos - 64)
+            rem_b = min(max_new - st.total_gen, self.max_len - eos_kv_pos - 256)
             ids2, overflow = st.sess.tool_prompt(tool_outs, max(32, rem_b))
             if overflow or len(ids2) + 8 >= self.max_len or len(ids2) <= len(st.tokens):
                 return False
@@ -1104,6 +1108,10 @@ class ContinuousBatchEngine:
             st.next_write_pos = new_wp
             st.detector.reset()
             st.detector.push(tok0)
+            if st.cross_detector.push(tok0):
+                st.loop_aborted = True
+                st.ended = False
+                return False
             if tok0 == self.end_id:
                 st.ended = True
                 return False
@@ -1135,7 +1143,7 @@ class ContinuousBatchEngine:
                     st.gen_mask.append(1)
                     st.total_gen += 1
                     tot_gen_tok += 1
-                    if st.detector.push(tid):
+                    if st.detector.push(tid) or st.cross_detector.push(tid):
                         st.loop_aborted = True
                         st.ended = False
                         done_now = True
